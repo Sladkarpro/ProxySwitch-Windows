@@ -1697,6 +1697,72 @@ fn engine_exit_during_initial_probe_backs_off_instead_of_looping() {
 }
 
 #[test]
+fn engine_exit_during_an_observation_restarts_at_once() {
+    let mut h = H::new();
+    h.healthy(ConnectMode::Normal, wifi());
+    let pid = h.sv.engine.unwrap().pid;
+    h.fire();
+    assert_eq!(h.step(), Step::Observing);
+    h.send(Input::EngineExited { pid });
+    // The observation looked at the engine before it exited.
+    h.observed(Ok(wifi()), true);
+    assert_eq!(h.count(|e| matches!(e, Effect::Probe { .. })), 0);
+    assert_eq!(h.step(), Step::Permitting);
+    h.finish_restart();
+    h.done(Outcome::Probed(Some((40, EXIT))));
+    assert!(matches!(h.sv.tunnel, Tunnel::Verified { .. }));
+}
+
+#[test]
+fn an_unproven_engine_that_exits_after_a_network_change_backs_off() {
+    for exit_at in [
+        Step::Observing,
+        Step::HealthProbing,
+        Step::Wait(Then::Observe),
+    ] {
+        let mut h = H::new();
+        h.ok(Command::Connect(ConnectMode::Normal));
+        h.done(Outcome::Installed(Ok(())));
+        h.observed(Ok(wifi()), false);
+        h.finish_restart();
+        let pid = h.sv.engine.unwrap().pid;
+        h.send(Input::NetworkChanged);
+        h.done(Outcome::Probed(None));
+        if exit_at != Step::Observing {
+            h.observed(Ok(wifi()), true);
+        }
+        if exit_at == Step::Wait(Then::Observe) {
+            h.done(Outcome::Probed(None));
+        }
+        assert_eq!(h.step(), exit_at);
+        h.send(Input::EngineExited { pid });
+        assert!(matches!(h.sv.tunnel, Tunnel::Retrying { .. }));
+        assert_eq!(h.timer(), Some(4000));
+        assert_eq!(h.count(is_start), 1);
+    }
+}
+
+#[test]
+fn a_new_tunnel_keeps_the_fast_probe_pace_after_a_network_change() {
+    let mut h = H::new();
+    h.ok(Command::Connect(ConnectMode::Normal));
+    h.done(Outcome::Installed(Ok(())));
+    h.observed(Ok(wifi()), false);
+    h.finish_restart();
+    // The new TUN reports itself as a network change.
+    h.send(Input::NetworkChanged);
+    h.done(Outcome::Probed(None));
+    h.observed(Ok(wifi()), true);
+    h.done(Outcome::Probed(None));
+    assert_eq!(h.timer(), Some(PROBE_PAUSE_MS));
+    h.fire();
+    h.observed(Ok(wifi()), true);
+    h.done(Outcome::Probed(Some((40, EXIT))));
+    assert!(matches!(h.sv.tunnel, Tunnel::Verified { .. }));
+    assert_eq!(h.count(is_start), 1);
+}
+
+#[test]
 fn failed_stop_engine_still_clears_engine_handle() {
     let mut h = H::new();
     h.healthy(ConnectMode::Normal, wifi());

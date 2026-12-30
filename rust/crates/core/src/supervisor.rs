@@ -690,10 +690,18 @@ impl Supervisor {
             return;
         }
         self.engine = None;
-        if matches!(
-            self.step,
-            Step::PermittingTun | Step::Probing(_) | Step::Wait(Then::Probe(_))
-        ) {
+        // A network change moves an unproven engine from the start probes to these steps.
+        let unproven = self.up_since.is_none()
+            && self.reconnect.is_none()
+            && (matches!(self.step, Step::Observing | Step::HealthProbing)
+                || (self.step == Step::Wait(Then::Observe)
+                    && matches!(self.tunnel, Tunnel::Checking { .. })));
+        if unproven
+            || matches!(
+                self.step,
+                Step::PermittingTun | Step::Probing(_) | Step::Wait(Then::Probe(_))
+            )
+        {
             // Engine died before its first probe ever succeeded: back off instead of tight-looping.
             self.mark_failed_uplink(now);
             self.fail(
@@ -873,7 +881,14 @@ impl Supervisor {
                     // One failed probe is often a queued CONNECT; only the recheck changes the state
                     // (right after a network blink `observed` counts the blink as the first failure).
                     if self.failures < 2 {
-                        self.wait(Then::Observe, HEALTH_RECHECK_MS);
+                        // The new TUN itself is a network change, so the probes after a start
+                        // usually end up here: keep their pace until the first success.
+                        let pause = if self.up_since.is_none() {
+                            PROBE_PAUSE_MS
+                        } else {
+                            HEALTH_RECHECK_MS
+                        };
+                        self.wait(Then::Observe, pause);
                     } else {
                         self.mark_failed_uplink(now);
                         if self.keep_running_engine(now) {
@@ -903,6 +918,8 @@ impl Supervisor {
     }
 
     fn observed(&mut self, uplink: Uplink, engine_ready: bool, now: Millis) {
+        // The engine may have exited after the observation saw it running.
+        let engine_ready = engine_ready && self.engine.is_some();
         if now < self.retry_not_before
             && (self
                 .candidate
