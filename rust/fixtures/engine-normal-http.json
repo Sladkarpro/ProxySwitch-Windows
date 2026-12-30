@@ -15,6 +15,9 @@
                                 }
                             ],
                 "final":  "dns",
+                "timeout":  "5s",
+                "cache_capacity":  8192,
+                "optimistic":  {"enabled":  true, "timeout":  "1h"},
                 "strategy":  "ipv4_only"
             },
     "outbounds":  [
@@ -24,6 +27,8 @@
                           "server_port":  8080,
                           "server":  "192.0.2.10",
                           "type":  "http",
+                          "tcp_keep_alive":  "1m",
+                          "tcp_keep_alive_interval":  "15s",
                           "bind_interface":  "Wi-Fi"
                       }
                   ],

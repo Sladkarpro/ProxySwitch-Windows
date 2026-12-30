@@ -9,6 +9,17 @@ use std::net::Ipv4Addr;
 pub const TUN_NAME: &str = "ProxySwitch";
 pub const STRIPE_DOMAINS: [&str; 3] = ["stripe.com", "stripe.network", "stripecdn.com"];
 pub const FAKE_RANGE: &str = "198.18.0.0/15";
+/// An address that expired less than this ago is used at once while a fresh one is requested.
+/// Without it every revisited site waits for a round trip through the proxy.
+const DNS_STALE_FOR: &str = "1h";
+/// Queries share one connection. When the proxy drops it silently, the engine opens another only
+/// after a query has timed out, 10 s by default, and no new site opens until then.
+const DNS_TIMEOUT: &str = "5s";
+/// A page asks for dozens of names, up to three records each; the default is 1024 records.
+const DNS_CACHE_RECORDS: u32 = 8192;
+/// Below the idle timeout of common routers, which is 5 minutes and equals the engine's default.
+const TCP_KEEP_ALIVE: &str = "1m";
+const TCP_KEEP_ALIVE_INTERVAL: &str = "15s";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineMode {
@@ -37,6 +48,7 @@ pub fn build(
     let tsubasa = settings.proxy_type == ProxyType::Tsubasa;
     if !tsubasa {
         proxy["bind_interface"] = uplink_name.into();
+        keep_alive(&mut proxy);
     }
     if settings.proxy_type == ProxyType::Socks {
         proxy["version"] = "5".into();
@@ -66,7 +78,13 @@ pub fn build(
         "tls": {"enabled": true, "server_name": "cloudflare-dns.com"},
         "detour": "proxy",
     })];
-    let mut dns = json!({"final": "dns", "strategy": "ipv4_only"});
+    let mut dns = json!({
+        "final": "dns",
+        "strategy": "ipv4_only",
+        "timeout": DNS_TIMEOUT,
+        "cache_capacity": DNS_CACHE_RECORDS,
+        "optimistic": {"enabled": true, "timeout": DNS_STALE_FOR},
+    });
     // The proxy refuses LAN addresses (`client_connect_invalid_ip`) and each refusal costs an
     // upstream CONNECT under the provider's concurrency limit.
     let private = json!({"ip_is_private": true, "action": "reject"});
@@ -102,7 +120,7 @@ pub fn build(
         }));
     }
     if has_bypass {
-        outbounds.push(json!({
+        let mut direct = json!({
             "type": "direct",
             "tag": "direct",
             "bind_interface": uplink_name,
@@ -111,7 +129,9 @@ pub fn build(
                 "server": "dns",
                 "strategy": "ipv4_only",
             },
-        }));
+        });
+        keep_alive(&mut direct);
+        outbounds.push(direct);
     }
     if payment_node.is_some() || has_bypass {
         dns_servers.push(json!({"type": "fakeip", "tag": "fakeip", "inet4_range": FAKE_RANGE}));
@@ -166,6 +186,11 @@ pub fn build(
         "route": {"rules": rules, "final": "proxy", "default_domain_resolver": "dns"},
     });
     serde_json::to_vec(&config).expect("a JSON value always serializes")
+}
+
+fn keep_alive(outbound: &mut Value) {
+    outbound["tcp_keep_alive"] = TCP_KEEP_ALIVE.into();
+    outbound["tcp_keep_alive_interval"] = TCP_KEEP_ALIVE_INTERVAL.into();
 }
 
 #[cfg(test)]
@@ -300,6 +325,7 @@ mod tests {
         assert_eq!(normal["outbounds"][1]["type"], "direct");
         assert_eq!(normal["outbounds"][1]["tag"], "direct");
         assert_eq!(normal["outbounds"][1]["bind_interface"], "Wi-Fi");
+        assert_eq!(normal["outbounds"][1]["tcp_keep_alive"], "1m");
         assert_eq!(
             normal["outbounds"][1]["domain_resolver"],
             json!({"server": "dns", "strategy": "ipv4_only"})
