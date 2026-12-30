@@ -6,15 +6,16 @@ use crate::paint::{
 use crate::pipe::{ManualResetEvent, PipeClient, PipeError};
 use crate::theme::{DESIGN_H, DESIGN_W, DWM_CAPTION, FrostLayout};
 use crate::tray::{
-    CMD_AUTOSTART, CMD_EXCEPTIONS, CMD_JOURNAL, CMD_NORMAL_PROTOCOL, CMD_PAYMENT, CMD_QUIT,
-    CMD_RECONNECT, CMD_REPAIR, CMD_SETTINGS, CMD_SHOW, CMD_TOGGLE, CMD_TSUBASA, Tray, WM_TRAY,
-    application_icon, show_menu,
+    CMD_AUTOSTART, CMD_EXCEPTIONS, CMD_JOURNAL, CMD_NORMAL_PROTOCOL, CMD_NOTIFICATIONS,
+    CMD_PAYMENT, CMD_QUIT, CMD_RECONNECT, CMD_REPAIR, CMD_SETTINGS, CMD_SHOW, CMD_TOGGLE,
+    CMD_TSUBASA, Tray, WM_TRAY, application_icon, show_menu,
 };
 use crate::{autostart, exceptions_dlg, first_run, journal_dlg, paths, settings_dlg};
 use proxyswitch_core::Millis;
 use proxyswitch_core::ipc::{
     Command, ConnectMode, Desired, PIPE_NAME, Protection, Reply, Snapshot, Tunnel,
 };
+use proxyswitch_core::notify::{Notice, Notifier};
 use proxyswitch_core::view::{
     Link, Operation, Phase, Power, StartupAction, UiLocal, View, render, startup_action,
 };
@@ -54,21 +55,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::{
-    NIN_SELECT, NINF_KEY, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BS_OWNERDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetLastActivePopup, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HMENU, IsChild, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, MB_ICONWARNING, MB_OK,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SW_HIDE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, FindWindowW, GW_OWNER, GWLP_USERDATA, GWLP_WNDPROC,
+    GetClientRect, GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HMENU, IsChild, IsDialogMessageW,
+    IsIconic, IsWindowVisible, KillTimer, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -192,6 +194,10 @@ struct WindowState {
     needs_tray_readd: bool,
     needs_tray_dpi_rebuild: bool,
 
+    notifier: Notifier,
+    notifications_enabled: bool,
+    pending_notice: Option<Notice>,
+
     link_lost: bool,
     snapshot: Option<Snapshot>,
     operation: Option<Operation>,
@@ -241,6 +247,8 @@ pub fn run(is_startup_hidden: bool, should_prompt_initial_settings: bool) -> Res
         let mut window_state = state.borrow_mut();
         window_state.tray = Some(tray);
         window_state.needs_tray_sync = false;
+        window_state.notifications_enabled =
+            first_run::load_ui_state(&paths::ui_state_file()).notifications;
     }
 
     spawn_event_subscriber_thread(hwnd, Arc::clone(&event_signal));
@@ -420,6 +428,9 @@ fn create_window(
         needs_tray_sync: false,
         needs_tray_readd: false,
         needs_tray_dpi_rebuild: false,
+        notifier: Notifier::default(),
+        notifications_enabled: true,
+        pending_notice: None,
         link_lost: false,
         snapshot: None,
         operation: None,
@@ -451,7 +462,7 @@ fn create_window(
     }
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-    let initial_refresh_ms = {
+    {
         let mut window_state = state.borrow_mut();
         window_state.hwnd = hwnd;
         window_state.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -473,19 +484,10 @@ fn create_window(
         }
         create_children(&mut window_state);
         apply_view_to_controls(&mut window_state, None);
-        effective_refresh_ms(&window_state, current_time_ms)
-    };
+    }
 
     sync_window_size_unlocked(&state, None);
-    if !is_startup_hidden {
-        let mut window_state = state.borrow_mut();
-        sync_refresh_timer(
-            hwnd,
-            true,
-            initial_refresh_ms,
-            &mut window_state.active_timer_ms,
-        );
-    }
+    sync_refresh_timer(&mut state.borrow_mut());
 
     Ok(state)
 }
@@ -681,6 +683,7 @@ fn sync_tray_unlocked(state: &RefCell<WindowState>) {
         if window_state.is_destroying {
             return;
         }
+        let notice = window_state.pending_notice.take();
         let Some(tray) = window_state.tray.take() else {
             window_state.needs_tray_sync = false;
             window_state.needs_tray_readd = false;
@@ -696,16 +699,20 @@ fn sync_tray_unlocked(state: &RefCell<WindowState>) {
             window_state.view.clone(),
             needs_readd,
             needs_dpi_rebuild,
+            notice,
         )
     };
 
-    let (mut tray, dpi, view, needs_readd, needs_dpi_rebuild) = extracted;
+    let (mut tray, dpi, view, needs_readd, needs_dpi_rebuild, notice) = extracted;
     if needs_dpi_rebuild {
         tray.rebuild_for_dpi(dpi, &view);
     } else if needs_readd {
         tray.re_add(&view);
     } else {
         tray.update(&view);
+    }
+    if let Some(notice) = notice {
+        tray.notify(&notice);
     }
 
     if let Ok(mut window_state) = state.try_borrow_mut()
@@ -729,37 +736,55 @@ fn show_main_window(hwnd: HWND) {
     }
 }
 
+fn verified_until(window_state: &WindowState) -> Option<Millis> {
+    let snapshot = window_state.snapshot.as_ref()?;
+    let Tunnel::Verified { at, .. } = snapshot.tunnel else {
+        return None;
+    };
+    let max_age = (u64::from(snapshot.settings.health_interval) + 20) * 1000;
+    Some(at.saturating_add(max_age))
+}
+
 fn effective_refresh_ms(window_state: &WindowState, now: Millis) -> Option<u32> {
+    let is_connected = matches!(window_state.view.phase, Phase::On | Phase::Payment)
+        && window_state.operation.is_none();
+    let until_stale =
+        verified_until(window_state).map(|expires_at| expires_at.saturating_sub(now) + 100);
+    if !window_state.is_window_visible {
+        // Nobody sees the window: wake up only when the tray icon or a notification is due.
+        let wake_ms = until_stale
+            .filter(|_| is_connected)
+            .into_iter()
+            .chain(window_state.notifier.due_in(now))
+            .min()?;
+        return Some(wake_ms.clamp(250, 60_000) as u32);
+    }
     match window_state.view.phase {
         Phase::Off if window_state.operation.is_none() => None,
-        Phase::On | Phase::Payment if window_state.operation.is_none() => {
+        _ if is_connected => {
             let mut next_ms = 60_000u64;
-            if let Some(snapshot) = window_state.snapshot.as_ref() {
-                if let Some(since) = snapshot.connected_since {
-                    let elapsed = now.saturating_sub(since);
-                    let until_next_minute = 60_000 - (elapsed % 60_000);
-                    next_ms = next_ms.min(until_next_minute.saturating_add(50));
-                }
-                if let Tunnel::Verified { at, .. } = snapshot.tunnel {
-                    let max_age = (u64::from(snapshot.settings.health_interval) + 20) * 1000;
-                    let expires_at = at.saturating_add(max_age);
-                    let until_stale = expires_at.saturating_sub(now).saturating_add(100);
-                    next_ms = next_ms.min(until_stale);
-                }
+            if let Some(since) = window_state
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.connected_since)
+            {
+                let elapsed = now.saturating_sub(since);
+                let until_next_minute = 60_000 - (elapsed % 60_000);
+                next_ms = next_ms.min(until_next_minute.saturating_add(50));
             }
+            next_ms = next_ms.min(until_stale.unwrap_or(next_ms));
             Some(next_ms.clamp(2_000, 60_000) as u32)
         }
         _ => Some(window_state.view.refresh_ms),
     }
 }
 
-fn sync_refresh_timer(
-    hwnd: HWND,
-    is_visible: bool,
-    desired_ms: Option<u32>,
-    active_timer_ms: &mut Option<u32>,
-) {
-    let target = if is_visible { desired_ms } else { None };
+fn sync_refresh_timer(window_state: &mut WindowState) {
+    let target = effective_refresh_ms(window_state, now_ms());
+    set_refresh_timer(window_state.hwnd, target, &mut window_state.active_timer_ms);
+}
+
+fn set_refresh_timer(hwnd: HWND, target: Option<u32>, active_timer_ms: &mut Option<u32>) {
     if *active_timer_ms == target {
         return;
     }
@@ -776,6 +801,16 @@ fn sync_refresh_timer(
     *active_timer_ms = target;
 }
 
+/// The window or one of its dialogs has the focus, so its text already tells the news.
+fn is_user_looking(hwnd: HWND) -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        !foreground.is_invalid()
+            && (foreground == hwnd
+                || GetWindow(foreground, GW_OWNER).is_ok_and(|owner| owner == hwnd))
+    }
+}
+
 fn present_main_window(hwnd: HWND, state: &RefCell<WindowState>) {
     let Some((event_signal, children)) = (|| {
         let Ok(mut window_state) = state.try_borrow_mut() else {
@@ -783,8 +818,6 @@ fn present_main_window(hwnd: HWND, state: &RefCell<WindowState>) {
         };
         window_state.is_window_visible = true;
         recompute_view(&mut window_state);
-        let desired_timer = effective_refresh_ms(&window_state, now_ms());
-        sync_refresh_timer(hwnd, true, desired_timer, &mut window_state.active_timer_ms);
         Some((
             Arc::clone(&window_state.event_signal),
             window_state.children.clone(),
@@ -846,26 +879,25 @@ fn recompute_view(window_state: &mut WindowState) {
         Link::Checking
     };
     let next_view = render(link, &local);
-    let tray_changed =
-        window_state.view.phase != next_view.phase || window_state.view.title != next_view.title;
-    if next_view == window_state.view {
-        let desired_timer = effective_refresh_ms(window_state, now);
-        sync_refresh_timer(
-            window_state.hwnd,
-            window_state.is_window_visible,
-            desired_timer,
-            &mut window_state.active_timer_ms,
-        );
-        return;
+    let notice = window_state.notifier.observe(link, &next_view, now);
+    if notice.is_some() && window_state.notifications_enabled && !is_user_looking(window_state.hwnd)
+    {
+        window_state.pending_notice = notice;
     }
-    let previous = std::mem::replace(&mut window_state.view, next_view);
-
+    let tray_changed = window_state.view.phase != next_view.phase
+        || window_state.view.title != next_view.title
+        || window_state.pending_notice.is_some();
     if tray_changed && !window_state.needs_tray_sync {
         window_state.needs_tray_sync = true;
         unsafe {
             let _ = PostMessageW(Some(window_state.hwnd), WM_SYNC_TRAY, WPARAM(0), LPARAM(0));
         }
     }
+    if next_view == window_state.view {
+        sync_refresh_timer(window_state);
+        return;
+    }
+    let previous = std::mem::replace(&mut window_state.view, next_view);
 
     let is_expanded = window_state.snapshot.as_ref().is_some_and(|snapshot| {
         snapshot.desired != Desired::Off && !snapshot.settings.proxy_profiles.names.is_empty()
@@ -884,13 +916,7 @@ fn recompute_view(window_state: &mut WindowState) {
             );
         }
     }
-    let desired_timer = effective_refresh_ms(window_state, now);
-    sync_refresh_timer(
-        window_state.hwnd,
-        window_state.is_window_visible,
-        desired_timer,
-        &mut window_state.active_timer_ms,
-    );
+    sync_refresh_timer(window_state);
     apply_view_to_controls(window_state, Some(&previous));
     if window_state.is_window_visible {
         unsafe {
@@ -1405,13 +1431,14 @@ fn copy_status_or_exit_ip(hwnd: HWND, state: &RefCell<WindowState>) {
     copy_text_to_clipboard(hwnd, &text_to_copy);
 }
 
-fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
+pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let utf16_units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let byte_length = utf16_units.len() * size_of::<u16>();
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
-            return;
+            return false;
         }
+        let mut copied = false;
         let _ = EmptyClipboard();
         if let Ok(memory_handle) = GlobalAlloc(GMEM_MOVEABLE, byte_length) {
             let locked_ptr = GlobalLock(memory_handle);
@@ -1422,13 +1449,15 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
                     utf16_units.len(),
                 );
                 let _ = GlobalUnlock(memory_handle);
-                let _ = SetClipboardData(
+                copied = SetClipboardData(
                     CF_UNICODETEXT.0 as u32,
                     Some(HANDLE(HGLOBAL(memory_handle.0).0)),
-                );
+                )
+                .is_ok();
             }
         }
         let _ = CloseClipboard();
+        copied
     }
 }
 
@@ -1543,13 +1572,7 @@ unsafe extern "system" fn wnd_proc(
             let is_showing = wparam.0 != 0;
             if let Ok(mut window_state) = state.try_borrow_mut() {
                 window_state.is_window_visible = is_showing;
-                let desired_timer = effective_refresh_ms(&window_state, now_ms());
-                sync_refresh_timer(
-                    hwnd,
-                    is_showing,
-                    desired_timer,
-                    &mut window_state.active_timer_ms,
-                );
+                sync_refresh_timer(&mut window_state);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1599,7 +1622,7 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 {
                 PBT_APMSUSPEND => {
                     if let Ok(mut window_state) = state.try_borrow_mut() {
-                        sync_refresh_timer(hwnd, false, None, &mut window_state.active_timer_ms);
+                        set_refresh_timer(hwnd, None, &mut window_state.active_timer_ms);
                     } else {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
@@ -1613,14 +1636,9 @@ unsafe extern "system" fn wnd_proc(
                         window_state.needs_tray_readd = true;
                         window_state.needs_tray_sync = true;
                         window_state.needs_layout_sync = true;
+                        window_state.notifier.resumed();
                         let is_visible = window_state.is_window_visible;
-                        let desired_timer = effective_refresh_ms(&window_state, now_ms());
-                        sync_refresh_timer(
-                            hwnd,
-                            is_visible,
-                            desired_timer,
-                            &mut window_state.active_timer_ms,
-                        );
+                        recompute_view(&mut window_state);
                         let children = window_state.children.clone();
                         let event_signal = Arc::clone(&window_state.event_signal);
                         drop(window_state);
@@ -1656,7 +1674,6 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH
                 && let Ok(mut window_state) = state.try_borrow_mut()
-                && window_state.is_window_visible
             {
                 recompute_view(&mut window_state);
             }
@@ -1753,7 +1770,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRAY => {
             let tray_event = (lparam.0 & 0xFFFF) as u32;
-            if matches!(tray_event, WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT) {
+            if matches!(
+                tray_event,
+                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK
+            ) {
                 present_main_window(hwnd, state);
             } else if tray_event == WM_MBUTTONUP {
                 let is_power_enabled = state
@@ -1763,10 +1783,11 @@ unsafe extern "system" fn wnd_proc(
                     handle_command(state, CMD_TOGGLE as i32);
                 }
             } else if matches!(tray_event, WM_CONTEXTMENU | WM_RBUTTONUP)
-                && let Ok((view, version)) = state.try_borrow().map(|window_state| {
+                && let Ok((view, version, notifications)) = state.try_borrow().map(|window_state| {
                     (
                         window_state.view.clone(),
                         window_state.snapshot.as_ref().map(|s| s.settings.version),
+                        window_state.notifications_enabled,
                     )
                 })
             {
@@ -1776,7 +1797,14 @@ unsafe extern "system" fn wnd_proc(
                         y: (wparam.0 >> 16) as i16 as i32,
                     });
                 if let (Some(name), Some(version)) = (
-                    show_menu(hwnd, &view, autostart::is_enabled(), true, anchor),
+                    show_menu(
+                        hwnd,
+                        &view,
+                        autostart::is_enabled(),
+                        notifications,
+                        true,
+                        anchor,
+                    ),
                     version,
                 ) {
                     select_proxy_profile(state, name, version);
@@ -1804,7 +1832,7 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 if let Ok(mut window_state) = state.try_borrow_mut() {
                     window_state.is_window_visible = false;
-                    sync_refresh_timer(hwnd, false, None, &mut window_state.active_timer_ms);
+                    sync_refresh_timer(&mut window_state);
                 } else {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
@@ -1918,7 +1946,7 @@ fn handle_command(state: &RefCell<WindowState>, command_id: i32) {
             }
         }
         id if id == ID_MORE as u32 => {
-            let Ok((button_hwnd, view)) = state.try_borrow().map(|window_state| {
+            let Ok((button_hwnd, view, notifications)) = state.try_borrow().map(|window_state| {
                 (
                     window_state
                         .children
@@ -1926,6 +1954,7 @@ fn handle_command(state: &RefCell<WindowState>, command_id: i32) {
                         .find(|(child_id, _)| *child_id == ID_MORE)
                         .map_or(hwnd, |(_, child)| *child),
                     window_state.view.clone(),
+                    window_state.notifications_enabled,
                 )
             }) else {
                 return;
@@ -1938,6 +1967,7 @@ fn handle_command(state: &RefCell<WindowState>, command_id: i32) {
                 hwnd,
                 &view,
                 autostart::is_enabled(),
+                notifications,
                 false,
                 Some(POINT {
                     x: button_rect.left,
@@ -2116,6 +2146,17 @@ fn handle_command(state: &RefCell<WindowState>, command_id: i32) {
                     autostart::set_enabled(!autostart::is_enabled(), &executable)
             {
                 show_error(hwnd, &error_message);
+            }
+        }
+        CMD_NOTIFICATIONS => {
+            let Ok(enabled) = state.try_borrow_mut().map(|mut window_state| {
+                window_state.notifications_enabled ^= true;
+                window_state.notifications_enabled
+            }) else {
+                return;
+            };
+            if let Err(error) = first_run::set_notifications(&paths::ui_state_file(), enabled) {
+                show_error(hwnd, &format!("Не удалось сохранить настройку: {error}"));
             }
         }
         CMD_SHOW => present_main_window(hwnd, state),

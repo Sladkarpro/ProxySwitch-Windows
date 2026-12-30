@@ -203,6 +203,64 @@ fn idle_refreshes_and_status_updates_preserve_the_native_buttons() {
 }
 
 #[test]
+fn a_hidden_window_wakes_up_only_for_a_stale_check_or_a_due_notice() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let (tx, _rx) = mpsc::channel();
+    let state = create_window(true, false, tx).unwrap();
+    let timer = || state.borrow().active_timer_ms;
+    let see = |snapshot: &Snapshot| {
+        handle_snapshot(&mut state.borrow_mut(), snapshot.clone());
+    };
+    let at_checking = timer();
+    let settings = SettingsSummary {
+        tsubasa: false,
+        tsubasa_configured: false,
+        normal_configured: true,
+        proxy_profiles: Default::default(),
+        configured: true,
+        password_stored: true,
+        password_migration_pending: false,
+        health_interval: 15,
+        version: 1,
+        proxy: None,
+        bypass_domains: Vec::new(),
+    };
+    let off = Supervisor::new(settings, 30).snapshot();
+    see(&off);
+    let at_off = timer();
+    let mut snapshot = off.clone();
+    snapshot.desired = Desired::Normal;
+    snapshot.protection = Protection::Active;
+    snapshot.tunnel = Tunnel::Verified {
+        at: now_ms(),
+        latency_ms: 80,
+    };
+    see(&snapshot);
+    let at_connected = timer();
+    snapshot.tunnel = Tunnel::Retrying { since: now_ms() };
+    see(&snapshot);
+    let at_retrying = timer();
+    let early_notice = state.borrow().pending_notice.clone();
+    see(&off);
+    let after_off = timer();
+    let hwnd = state.borrow().hwnd;
+    unsafe { DestroyWindow(hwnd).unwrap() };
+    drop(state);
+    unsafe { CoUninitialize() };
+
+    assert_eq!((at_checking, at_off, after_off), (None, None, None));
+    assert!(
+        at_connected.is_some_and(|ms| (30_000..=35_100).contains(&ms)),
+        "{at_connected:?}"
+    );
+    assert!(
+        at_retrying.is_some_and(|ms| (10_000..=15_000).contains(&ms)),
+        "{at_retrying:?}"
+    );
+    assert_eq!(early_notice, None);
+}
+
+#[test]
 fn offscreen_window_origin_recenters_inside_monitor_work_area() {
     let work_area = RECT {
         left: 0,

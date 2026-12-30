@@ -7,10 +7,31 @@ use proxyswitch_core::win::dpapi;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct UiState {
     pub first_run_done: bool,
+    /// Tray notifications about a lost and restored tunnel; written only when turned off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub notifications: bool,
+    /// Fields of other versions survive a change made by this one.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            first_run_done: false,
+            notifications: true,
+            other: Default::default(),
+        }
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -47,15 +68,18 @@ pub fn read_migration(path: &Path) -> Option<MigrationInfo> {
 }
 
 pub fn setup_local_state(ui_state_path: &Path) -> io::Result<()> {
-    if !load_ui_state(ui_state_path).first_run_done {
-        save_ui_state(
-            ui_state_path,
-            &UiState {
-                first_run_done: true,
-            },
-        )?;
+    let mut state = load_ui_state(ui_state_path);
+    if !state.first_run_done {
+        state.first_run_done = true;
+        save_ui_state(ui_state_path, &state)?;
     }
     Ok(())
+}
+
+pub fn set_notifications(ui_state_path: &Path, enabled: bool) -> io::Result<()> {
+    let mut state = load_ui_state(ui_state_path);
+    state.notifications = enabled;
+    save_ui_state(ui_state_path, &state)
 }
 
 pub fn migrate_legacy_password(legacy_root: &Path) -> Result<(), String> {
@@ -114,6 +138,22 @@ mod tests {
         std::fs::write(&ui_json, existing).unwrap();
         setup_local_state(&ui_json).unwrap();
         assert_eq!(std::fs::read(&ui_json).unwrap(), existing);
+
+        let saved = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&ui_json).unwrap()).unwrap()
+        };
+        assert!(load_ui_state(&ui_json).notifications);
+        set_notifications(&ui_json, false).unwrap();
+        assert_eq!(
+            saved(),
+            json!({"firstRunDone": true, "notifications": false, "legacyField": "value"})
+        );
+        assert!(!load_ui_state(&ui_json).notifications);
+        set_notifications(&ui_json, true).unwrap();
+        assert_eq!(
+            saved(),
+            json!({"firstRunDone": true, "legacyField": "value"})
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

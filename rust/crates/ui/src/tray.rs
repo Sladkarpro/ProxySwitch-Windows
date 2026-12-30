@@ -1,13 +1,15 @@
 //! System tray icon (`NOTIFYICON_VERSION_4`), 5 DPI-scaled phase icons, and context menu
 //! (`ProxySwitch.ps1:1393-1462`, task 4.1).
 
+use proxyswitch_core::notify::{Notice, NoticeKind};
 use proxyswitch_core::view::{Phase, View};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON, HMENU, IMAGE_ICON,
@@ -34,6 +36,7 @@ pub const CMD_REPAIR: u32 = 2010;
 pub const CMD_AUTOSTART: u32 = 2011;
 pub const CMD_QUIT: u32 = 2012;
 pub const CMD_EXCEPTIONS: u32 = 2013;
+pub const CMD_NOTIFICATIONS: u32 = 2014;
 pub const CMD_PROXY_PROFILE_BASE: u32 = 2100;
 pub const MAX_TRAY_PROXY_PROFILES: u32 = 32;
 
@@ -130,7 +133,7 @@ impl Tray {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = self.icons.get(Phase::Off);
-        set_tip(&mut nid, "ProxySwitch");
+        copy_text(&mut nid.szTip, "ProxySwitch");
         // SAFETY: `nid` is zero-initialized except valid fields.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
             nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -152,9 +155,26 @@ impl Tray {
         let mut nid = self.base_nid();
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.hIcon = self.icons.get(view.phase);
-        set_tip(&mut nid, &view.tray_text());
+        copy_text(&mut nid.szTip, &view.tray_text());
         // SAFETY: modifies existing tray icon.
         self.added = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+    }
+
+    /// Windows shows the balloon as a toast and keeps it back while the user presents or plays.
+    pub fn notify(&self, notice: &Notice) {
+        let mut nid = self.base_nid();
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_RESPECT_QUIET_TIME
+            | match notice.kind {
+                NoticeKind::Trouble => NIIF_WARNING,
+                NoticeKind::Restored => NIIF_INFO,
+            };
+        copy_text(&mut nid.szInfoTitle, &notice.title);
+        copy_text(&mut nid.szInfo, &notice.text);
+        // SAFETY: modifies existing tray icon.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     fn base_nid(&self) -> NOTIFYICONDATAW {
@@ -179,12 +199,19 @@ impl Drop for Tray {
     }
 }
 
-fn set_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let max = nid.szTip.len().saturating_sub(1);
-    let count = units.len().min(max);
-    nid.szTip[..count].copy_from_slice(&units[..count]);
-    nid.szTip[count] = 0;
+/// Fills a fixed shell field: cut between characters, always NUL-terminated.
+fn copy_text(field: &mut [u16], text: &str) {
+    let max = field.len().saturating_sub(1);
+    let mut count = 0;
+    for ch in text.chars() {
+        let end = count + ch.len_utf16();
+        if end > max {
+            break;
+        }
+        ch.encode_utf16(&mut field[count..end]);
+        count = end;
+    }
+    field[count] = 0;
 }
 
 /// Shows either the tray context menu (`include_window_items = true`) or the "More" button menu
@@ -193,6 +220,7 @@ pub fn show_menu(
     hwnd: HWND,
     view: &View,
     autostart_checked: bool,
+    notifications_checked: bool,
     include_window_items: bool,
     anchor: Option<POINT>,
 ) -> Option<&str> {
@@ -312,6 +340,13 @@ pub fn show_menu(
             !view.enabled.autostart,
             autostart_checked,
         );
+        append_item(
+            root,
+            CMD_NOTIFICATIONS,
+            "Уведомлять об обрывах",
+            false,
+            notifications_checked,
+        );
         append_item(root, CMD_QUIT, view.quit_label, !view.enabled.quit, false);
 
         let pt = match anchor {
@@ -395,5 +430,23 @@ unsafe fn append_submenu(parent: HMENU, sub: HMENU, text: &str, disabled: bool) 
     // SAFETY: `sub` becomes owned by `parent` on success.
     unsafe {
         let _ = AppendMenuW(parent, flags, sub.0 as usize, PCWSTR(w.as_ptr()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_text_is_cut_between_characters() {
+        let mut field = [0xFFFFu16; 6];
+        copy_text(&mut field, "ab");
+        assert_eq!(field[..3], [97, 98, 0]);
+        copy_text(&mut field, "туннель");
+        assert_eq!(String::from_utf16(&field[..5]).unwrap(), "тунне");
+        assert_eq!(field[5], 0);
+        // The pair of the emoji does not fit whole.
+        copy_text(&mut field, "abcd😀");
+        assert_eq!(field[..5], [97, 98, 99, 100, 0]);
     }
 }

@@ -4,7 +4,7 @@ use crate::ipc::SettingsSummary;
 // 2026-11-20T12:00:00Z, 15:00:00 in Moscow.
 const NOW: Millis = 1_795_176_000_000;
 
-fn snap(desired: Desired, protection: Protection, tunnel: Tunnel) -> Snapshot {
+pub(crate) fn snap(desired: Desired, protection: Protection, tunnel: Tunnel) -> Snapshot {
     Snapshot {
         seq: 1,
         desired,

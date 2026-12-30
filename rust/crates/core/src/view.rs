@@ -452,4 +452,4 @@ fn clock_time(ms: Millis, offset_minutes: i32) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

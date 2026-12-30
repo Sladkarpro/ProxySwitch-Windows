@@ -2,6 +2,7 @@ pub mod engine_config;
 pub mod happ;
 pub mod ipc;
 pub mod journal;
+pub mod notify;
 pub mod report;
 pub mod secret;
 pub mod settings;
