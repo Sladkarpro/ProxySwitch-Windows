@@ -1,0 +1,26 @@
+session-on	Начато включение защиты
+session-off	Зарегистрирована отметка Off
+uplink-unavailable	Нет физического подключения или маршрута
+uplink-restored	Физическое подключение и маршрут доступны
+restart-start	Начат перезапуск
+restart-ready	Ядро запущено
+restart-failed	Ошибка перезапуска
+probe-waiting	Ожидание сети
+probe-checking	Проверяется туннель
+probe-retrying	Повтор восстановления
+probe-verified	HTTPS через туннель подтверждён
+restore-partial	Неполное восстановление
+dhcp-renew-start	Запрошено обновление аренды DHCP на физическом адаптере
+dhcp-renew-returned	DHCP-клиент подтвердил выполнение запроса
+dhcp-renew-unconfirmed	Результат запроса DHCP пока не подтверждён
+feedback-mark	Пользователь отметил сбой
+action-On	Нажато включение
+action-Off	Запрошено отключение
+action-Payment	Запрошена смена режима оплаты
+action-Reconnect	Запрошено переподключение
+action-ProfileNY	Выбран английский профиль
+action-ProfileStandard	Выбран стандартный профиль
+action-failed	Операция завершилась ошибкой
+protection-ready	Блокировка прямого выхода установлена
+engine-stop-no-uplink	Остановка движка из-за потери физической сети
+probe-endpoint-failed	Контрольный HTTPS-запрос завершился ошибкой

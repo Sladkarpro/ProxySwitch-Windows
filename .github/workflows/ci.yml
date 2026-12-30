@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rust fmt · clippy · test · Go engine test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: cargo fmt check
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+      - name: go engine tests
+        shell: pwsh
+        run: ./rust/engine/build-engine.ps1

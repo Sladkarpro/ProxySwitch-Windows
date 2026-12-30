@@ -1,0 +1,13 @@
+﻿{
+    "version":  1,
+    "proxyHost":  "192.0.2.10",
+    "proxyPort":  8080,
+    "proxyType":  "http",
+    "proxyUser":  "",
+    "proxyPassword":  "",
+    "expectedExitIp":  "",
+    "healthInterval":  15,
+    "maxRetryDelay":  30,
+    "happPath":  "C:\\Program Files\\FlyFrogLLC\\Happ\\core\\xray.exe",
+    "happPort":  10808
+}

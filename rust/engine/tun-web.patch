@@ -1,0 +1,34 @@
+--- a/conn.go
++++ b/conn.go
+@@ -103,10 +103,29 @@
+ 	ctx = adapter.WithContext(ctx, &metadata)
++	dialCtx := ctx
++	var finishHTTPClient func(error) (net.Conn, bool)
++	if target, ok := this.(adapter.Outbound); ok && target.Type() == C.TypeHTTP && metadata.InboundType == C.TypeTun {
++		var err error
++		dialCtx, finishHTTPClient, err = watchHTTPClient(ctx, conn, metadata.Destination.Port)
++		if err != nil {
++			N.CloseOnHandshakeFailure(conn, onClose, err)
++			return
++		}
++	}
+ 	var (
+ 		remoteConn net.Conn
+ 		err        error
+ 	)
+ 	if len(metadata.DestinationAddresses) > 0 || metadata.Destination.IsIP() {
+-		remoteConn, err = dialer.DialSerialNetwork(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
++		remoteConn, err = dialer.DialSerialNetwork(dialCtx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+ 	} else {
+-		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
++		remoteConn, err = this.DialContext(dialCtx, N.NetworkTCP, metadata.Destination)
++	}
++	if finishHTTPClient != nil {
++		var clientClosed bool
++		conn, clientClosed = finishHTTPClient(err)
++		if err == nil && clientClosed {
++			remoteConn.Close()
++			N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
++			return
++		}
+ 	}

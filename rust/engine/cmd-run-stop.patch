@@ -1,0 +1,5 @@
+--- a/cmd_run.go
++++ b/cmd_run.go
+@@ -189,1 +189,2 @@
+ 	defer signal.Stop(osSignals)
++	watchStopEvent(osSignals)

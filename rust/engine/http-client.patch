@@ -1,0 +1,57 @@
+--- a/client.go
++++ b/client.go
+@@ -6,0 +7 @@
++	"fmt"
+@@ -10,0 +12 @@
++	"time"
+@@ -21,0 +24 @@
++	gate       *connectGate
+@@ -32,6 +35,7 @@
+-	Dialer   N.Dialer
+-	Server   M.Socksaddr
+-	Username string
+-	Password string
+-	Path     string
+-	Headers  http.Header
++	LogPolicyClose func(...any)
++	Dialer         N.Dialer
++	Server         M.Socksaddr
++	Username       string
++	Password       string
++	Path           string
++	Headers        http.Header
+@@ -41,0 +46 @@
++		gate:       defaultConnectGate(),
+@@ -48,0 +54 @@
++	client.gate.logPolicyClose = options.LogPolicyClose
+@@ -61 +67 @@
+-func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (result net.Conn, err error) {
++func (c *Client) handshake(ctx context.Context, network string, destination M.Socksaddr, queued time.Duration) (result net.Conn, err error) {
+@@ -69,0 +76,12 @@
++	stage := "proxy_tcp"
++	stageStarted := time.Now()
++	var tcpElapsed time.Duration
++	defer func() {
++		if err != nil {
++			elapsed := time.Since(stageStarted).Round(time.Millisecond)
++			if stage == "proxy_tcp" {
++				tcpElapsed = elapsed
++			}
++			err = fmt.Errorf("HTTP CONNECT stage=%s queue=%s tcp=%s stage_elapsed=%s: %w", stage, queued, tcpElapsed, elapsed, err)
++		}
++	}()
+@@ -73,0 +92,3 @@
++	tcpElapsed = time.Since(stageStarted).Round(time.Millisecond)
++	stage = "connect_write"
++	stageStarted = time.Now()
+@@ -124,0 +146,2 @@
++	stage = "connect_response"
++	stageStarted = time.Now()
+@@ -141,0 +165,7 @@
++		if response.StatusCode == http.StatusTooManyRequests {
++			hint := limitHint(response, conn)
++			wait := c.gate.limited(response.Header.Get("Retry-After"), hint)
++			active, capacity := c.gate.streamCounts()
++			conn.Close()
++			return nil, E.New("unexpected status: ", response.Status, " (CONNECT pause ", wait, ", provider reason: ", hint, ", open streams: ", active, ", local limit: ", capacity, ", headers: ", headerNames(response.Header), ")")
++		}

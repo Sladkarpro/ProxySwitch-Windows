@@ -1,0 +1,15 @@
+/bin/
+private/
+*.log
+*.lnk
+backup/
+__pycache__/
+*.pyc
+*.dpapi
+*.sqlite*
+*.tmp
+Diagnose-Firewall.ps1
+rust/target/
+rust/dist/
+linux/dist/
+releases/

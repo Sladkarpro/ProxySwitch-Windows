@@ -1,0 +1,9 @@
+{"seconds":0,"utc":"2026-11-01T09:00:00.0000000Z","event":"session-on"}
+{"seconds":0,"utc":"2026-11-20T10:00:00.0000000Z","event":"session-on"}
+{"seconds":0,"utc":"2026-11-20T10:00:01.2500000Z","event":"action-On"}
+{"seconds":12.34,"utc":"2026-11-20T10:05:00.0000000Z","event":"uplink-unavailable"}
+{"seconds":0,"utc":"2026-11-20T10:05:12.3400000Z","event":"uplink-rest
+{"seconds":3.5,"utc":"2026-11-20T10:05:15.8400000Z","event":"restart-ready"}
+{"seconds":1.07,"utc":"2026-11-20T10:05:16.9100000Z","event":"probe-verified"}
+{"seconds":0,"utc":"2026-11-20T10:06:00.0000000Z","event":"future-event"}
+{"seconds":0,"utc":"2026-11-20T11:00:00.0000000Z","event":"session-off"}

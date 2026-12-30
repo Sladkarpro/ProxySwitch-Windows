@@ -1,0 +1,75 @@
+﻿{
+    "dns":  {
+                "servers":  [
+                                {
+                                    "tag":  "dns",
+                                    "server_port":  443,
+                                    "server":  "1.1.1.1",
+                                    "path":  "/dns-query",
+                                    "type":  "https",
+                                    "tls":  {
+                                                "server_name":  "cloudflare-dns.com",
+                                                "enabled":  true
+                                            },
+                                    "detour":  "proxy"
+                                }
+                            ],
+                "final":  "dns",
+                "strategy":  "ipv4_only"
+            },
+    "outbounds":  [
+                      {
+                          "version":  "5",
+                          "username":  "fixture-user",
+                          "server_port":  8080,
+                          "connect_timeout":  "10s",
+                          "type":  "socks",
+                          "bind_interface":  "Wi-Fi",
+                          "tag":  "proxy",
+                          "server":  "192.0.2.10"
+                      }
+                  ],
+    "inbounds":  [
+                     {
+                         "tag":  "tun",
+                         "interface_name":  "ProxySwitch",
+                         "strict_route":  true,
+                         "auto_route":  true,
+                         "type":  "tun",
+                         "address":  [
+                                         "172.28.244.1/30",
+                                         "fdfe:dcba:9876::1/126"
+                                     ],
+                         "stack":  "gvisor"
+                     }
+                 ],
+    "log":  {
+                "output":  "C:\\fixture\\engine.log",
+                "timestamp":  true,
+                "level":  "warn"
+            },
+    "route":  {
+                  "default_domain_resolver":  "dns",
+                  "final":  "proxy",
+                  "rules":  [
+                                {
+                                    "action":  "hijack-dns",
+                                    "port":  53
+                                },
+                                {
+                                    "action":  "reject",
+                                    "network":  "udp"
+                                },
+                                {
+                                    "ip_cidr":  [
+                                                    "::/0"
+                                                ],
+                                    "action":  "reject"
+                                },
+                                {
+                                    "ip_is_private":  true,
+                                    "action":  "reject"
+                                }
+                            ]
+              }
+}

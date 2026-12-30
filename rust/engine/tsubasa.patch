@@ -1,0 +1,8 @@
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -27,1 +27,2 @@
+ 	"github.com/sagernet/sing-box/protocol/http"
++	"github.com/sagernet/sing-box/protocol/tsubasa"
+@@ -92,1 +93,2 @@
+ 	http.RegisterOutbound(registry)
++	tsubasa.RegisterOutbound(registry)

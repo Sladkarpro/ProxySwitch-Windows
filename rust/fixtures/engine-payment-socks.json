@@ -1,0 +1,153 @@
+﻿{
+    "inbounds":  [
+                     {
+                         "strict_route":  true,
+                         "type":  "tun",
+                         "interface_name":  "ProxySwitch",
+                         "stack":  "gvisor",
+                         "route_exclude_address":  [
+                                                       "203.0.113.10/32"
+                                                   ],
+                         "auto_route":  true,
+                         "tag":  "tun",
+                         "address":  [
+                                         "172.28.244.1/30",
+                                         "fdfe:dcba:9876::1/126"
+                                     ]
+                     }
+                 ],
+    "dns":  {
+                "servers":  [
+                                {
+                                    "tag":  "dns",
+                                    "server_port":  443,
+                                    "server":  "1.1.1.1",
+                                    "path":  "/dns-query",
+                                    "type":  "https",
+                                    "tls":  {
+                                                "server_name":  "cloudflare-dns.com",
+                                                "enabled":  true
+                                            },
+                                    "detour":  "proxy"
+                                },
+                                {
+                                    "inet4_range":  "198.18.0.0/15",
+                                    "tag":  "fakeip",
+                                    "type":  "fakeip"
+                                }
+                            ],
+                "final":  "dns",
+                "rules":  [
+                              {
+                                  "rcode":  "NOERROR",
+                                  "domain_suffix":  [
+                                                        "stripe.com",
+                                                        "stripe.network",
+                                                        "stripecdn.com"
+                                                    ],
+                                  "query_type":  [
+                                                     "AAAA",
+                                                     "HTTPS",
+                                                     "SVCB"
+                                                 ],
+                                  "action":  "predefined"
+                              },
+                              {
+                                  "server":  "fakeip",
+                                  "rewrite_ttl":  30,
+                                  "domain_suffix":  [
+                                                        "stripe.com",
+                                                        "stripe.network",
+                                                        "stripecdn.com"
+                                                    ],
+                                  "query_type":  [
+                                                     "A"
+                                                 ],
+                                  "action":  "route"
+                              }
+                          ],
+                "strategy":  "ipv4_only"
+            },
+    "log":  {
+                "output":  "C:\\fixture\\engine.log",
+                "timestamp":  true,
+                "level":  "warn"
+            },
+    "route":  {
+                  "default_domain_resolver":  "dns",
+                  "final":  "proxy",
+                  "rules":  [
+                                {
+                                    "sniffer":  [
+                                                    "tls",
+                                                    "http",
+                                                    "dns"
+                                                ],
+                                    "action":  "sniff"
+                                },
+                                {
+                                    "protocol":  "dns",
+                                    "action":  "hijack-dns"
+                                },
+                                {
+                                    "action":  "hijack-dns",
+                                    "port":  53
+                                },
+                                {
+                                    "action":  "reject",
+                                    "network":  "udp"
+                                },
+                                {
+                                    "ip_cidr":  [
+                                                    "::/0"
+                                                ],
+                                    "action":  "reject"
+                                },
+                                {
+                                    "ip_is_private":  true,
+                                    "action":  "reject"
+                                },
+                                {
+                                    "ip_cidr":  [
+                                                    "203.0.113.10/32"
+                                                ],
+                                    "action":  "reject"
+                                },
+                                {
+                                    "outbound":  "happ",
+                                    "domain_suffix":  [
+                                                          "stripe.com",
+                                                          "stripe.network",
+                                                          "stripecdn.com"
+                                                      ],
+                                    "action":  "route"
+                                },
+                                {
+                                    "ip_cidr":  [
+                                                    "198.18.0.0/15"
+                                                ],
+                                    "action":  "reject"
+                                }
+                            ]
+              },
+    "outbounds":  [
+                      {
+                          "version":  "5",
+                          "username":  "fixture-user",
+                          "server_port":  8080,
+                          "connect_timeout":  "10s",
+                          "type":  "socks",
+                          "bind_interface":  "Wi-Fi",
+                          "tag":  "proxy",
+                          "server":  "192.0.2.10"
+                      },
+                      {
+                          "tag":  "happ",
+                          "version":  "5",
+                          "server_port":  10808,
+                          "server":  "127.0.0.1",
+                          "type":  "socks",
+                          "connect_timeout":  "5s"
+                      }
+                  ]
+}
