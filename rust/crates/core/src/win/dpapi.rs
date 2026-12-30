@@ -151,9 +151,15 @@ mod tests {
                 "-Command",
                 "ConvertTo-SecureString 'test-пароль' -AsPlainText -Force | ConvertFrom-SecureString",
             ])
+            // Under PowerShell 7 this names its modules, which 5.1 finds first and cannot load.
+            .env_remove("PSModulePath")
             .output()
             .expect("Windows PowerShell 5.1");
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let blob = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             decode_legacy_password(&blob).unwrap().expose(),
