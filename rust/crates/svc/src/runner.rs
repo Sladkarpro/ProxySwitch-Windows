@@ -120,6 +120,7 @@ enum DirectCmdKind {
     SetTsubasa,
     SelectProfile,
     SaveProfile,
+    DeleteProfile,
     SaveBypassDomains,
     SaveSettings,
     SetPassword,
@@ -132,6 +133,7 @@ fn direct_cmd_kind(cmd: &IpcCommand) -> Option<DirectCmdKind> {
         IpcCommand::SetTsubasa { .. } => Some(DirectCmdKind::SetTsubasa),
         IpcCommand::SelectProfile { .. } => Some(DirectCmdKind::SelectProfile),
         IpcCommand::SaveProfile { .. } => Some(DirectCmdKind::SaveProfile),
+        IpcCommand::DeleteProfile { .. } => Some(DirectCmdKind::DeleteProfile),
         IpcCommand::SaveBypassDomains { .. } => Some(DirectCmdKind::SaveBypassDomains),
         IpcCommand::SaveSettings { .. } => Some(DirectCmdKind::SaveSettings),
         IpcCommand::SetPassword { .. } => Some(DirectCmdKind::SetPassword),
@@ -947,6 +949,15 @@ impl RuntimeCtx {
     }
 }
 
+async fn persist_machine(updated: Machine) -> Result<Machine, String> {
+    tokio::task::spawn_blocking(move || {
+        secret_store::save_machine(&paths::settings_file(), &updated).map(|()| updated)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_direct_command(
     id: u64,
@@ -971,7 +982,8 @@ async fn handle_direct_command(
             ..
         }
     );
-    let returns_settings = matches!(&cmd, IpcCommand::SaveBypassDomains { .. });
+    let deletes_profile = matches!(&cmd, IpcCommand::DeleteProfile { .. });
+    let returns_settings = deletes_profile || matches!(&cmd, IpcCommand::SaveBypassDomains { .. });
     let cmd = match cmd {
         IpcCommand::SetTsubasa { enabled, version } => {
             let Some(name) = machine.profiles.for_protocol(enabled) else {
@@ -1096,21 +1108,24 @@ async fn handle_direct_command(
             match result {
                 Ok(updated) => {
                     if saves_profile {
-                        let path_owned = paths::settings_file();
-                        let machine_to_save = updated.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            secret_store::save_machine(&path_owned, &machine_to_save)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => Ok(updated),
-                            Ok(Err(error)) => Err(error.to_string()),
-                            Err(error) => Err(error.to_string()),
-                        }
+                        persist_machine(updated).await
                     } else {
                         Ok(updated)
                     }
                 }
+                Err(error) => Err(error),
+            }
+        }
+        IpcCommand::DeleteProfile { name, version } => {
+            if !off_and_absent {
+                return Response::err(
+                    id,
+                    CODE_INVALID_REQUEST,
+                    "Сначала отключите туннель, затем измените настройки.",
+                );
+            }
+            match profiles::delete(machine, &name, version) {
+                Ok(updated) => persist_machine(updated).await,
                 Err(error) => Err(error),
             }
         }
@@ -1138,19 +1153,7 @@ async fn handle_direct_command(
                 );
             }
             match profiles::save_bypass_domains(machine, normalized, version) {
-                Ok(updated) => {
-                    let path_owned = paths::settings_file();
-                    let machine_to_save = updated.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        secret_store::save_machine(&path_owned, &machine_to_save)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => Ok(updated),
-                        Ok(Err(error)) => Err(error.to_string()),
-                        Err(error) => Err(error.to_string()),
-                    }
-                }
+                Ok(updated) => persist_machine(updated).await,
                 Err(error) => Err(error),
             }
         }
@@ -1232,10 +1235,14 @@ async fn handle_direct_command(
         active_op_cancel,
     )
     .await;
-    if clears_password
-        && let Err(error) =
-            secret_store::remove_cleared_legacy_password(machine, &paths::secret_file())
-    {
+    let legacy_cleanup = if clears_password {
+        secret_store::remove_cleared_legacy_password(machine, &paths::secret_file())
+    } else if deletes_profile {
+        secret_store::remove_orphaned_legacy_password(machine, &paths::secret_file())
+    } else {
+        Ok(())
+    };
+    if let Err(error) = legacy_cleanup {
         return Response::err(
             id,
             CODE_INVALID_REQUEST,

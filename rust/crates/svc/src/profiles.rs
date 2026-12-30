@@ -558,6 +558,29 @@ pub fn save_bypass_domains(
     Ok(next)
 }
 
+/// Forgets a profile with its password. Only a profile the service does not use may go, so the
+/// address and the password of the next connection stay as they are.
+pub fn delete(machine: &Machine, name: &str, version: u64) -> Result<Machine, String> {
+    if version != machine.settings_version {
+        return Err("Список профилей изменился. Откройте настройки ещё раз.".into());
+    }
+    if name == machine.profiles.active {
+        return Err(format!(
+            "Профиль «{name}» сейчас выбран. Сначала выберите другой профиль."
+        ));
+    }
+    let mut next = machine.clone();
+    next.profiles
+        .entries
+        .remove(name)
+        .ok_or("Профиль больше не существует.")?;
+    if next.profiles.alternate.as_deref() == Some(name) {
+        next.profiles.alternate = None;
+    }
+    next.settings_version += 1;
+    Ok(next)
+}
+
 pub async fn select(
     machine: &Machine,
     name: String,
@@ -808,6 +831,32 @@ mod tests {
             select(&beta, "Work".into(), 5, &legacy, false)
                 .await
                 .is_err()
+        );
+        let main = delete(&beta, settings::MAIN_PROFILE, 6).unwrap();
+        assert_eq!(main.settings_version, 7);
+        assert_eq!(main.settings, beta.settings);
+        assert_eq!(
+            main.profiles.entries.keys().collect::<Vec<_>>(),
+            ["Beta", "Work"]
+        );
+        assert_eq!(
+            delete(&main, settings::MAIN_PROFILE, 7).unwrap_err(),
+            "Профиль больше не существует."
+        );
+        assert!(delete(&main, "Beta", 7).unwrap_err().contains("выбран"));
+        assert!(delete(&main, "Work", 6).unwrap_err().contains("изменился"));
+        let alone = delete(&main, "Work", 7).unwrap();
+        let alone = settings::read_machine(&settings::write_machine(&alone)).unwrap();
+        assert_eq!(alone.profiles.alternate, None);
+        assert_eq!(alone.profiles.for_protocol(false), None);
+        assert_eq!(
+            active_password(&alone, &legacy).unwrap().unwrap().expose(),
+            "new-server"
+        );
+        assert!(
+            delete(&original, settings::MAIN_PROFILE, 4)
+                .unwrap_err()
+                .contains("выбран")
         );
         let restored = select(&beta, "Work".into(), 6, &legacy, false)
             .await

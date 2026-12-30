@@ -3,7 +3,7 @@
 use crate::pipe::PipeClient;
 use crate::theme::{
     BG_TOP, BTN_SECONDARY_BG, BTN_SECONDARY_BORDER, BTN_SECONDARY_FG, INPUT_BG, TEXT_BRIGHT,
-    TEXT_BUTTON, TEXT_PRIMARY, TEXT_SUBTLE,
+    TEXT_BUTTON, TEXT_SUBTLE,
 };
 use proxyswitch_core::ipc::{Command, PasswordChange, Reply};
 use proxyswitch_core::secret::{Secret, zeroize_string, zeroize_u16_slice};
@@ -21,18 +21,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{BST_CHECKED, DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetDlgItem, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IsDialogMessageW, MB_ICONWARNING, MB_OK, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_SETFONT, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetClientRect, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IDYES,
+    IsDialogMessageW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -44,6 +46,7 @@ const ID_CANCEL: isize = 3002;
 const ID_CLEAR_PWD: isize = 3003;
 const ID_PROFILE: isize = 3004;
 const ID_TYPE: isize = 3005;
+const ID_DELETE_PROFILE: isize = 3006;
 const PROTOCOLS: [&str; 3] = ["http", "socks", "tsubasa"];
 
 fn protocol_index(value: &Value) -> usize {
@@ -53,6 +56,7 @@ fn protocol_index(value: &Value) -> usize {
         .unwrap_or_default()
 }
 const WM_SAVE_DONE: u32 = WM_APP + 21;
+const WM_DELETE_DONE: u32 = WM_APP + 22;
 
 const FIELDS: [(&str, &str); 12] = [
     ("activeProfile", "Профиль прокси"),
@@ -81,6 +85,16 @@ struct DlgState {
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
     font: HFONT,
+}
+
+impl DlgState {
+    fn control(&self, key: &str) -> HWND {
+        self.controls
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, hwnd)| *hwnd)
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for DlgState {
@@ -221,8 +235,8 @@ fn create_controls(
         let profile_name = dialog_state.loaded_profile.borrow().clone();
         (dialog_state.font, profile_name)
     };
-    let mut profile_names = Vec::new();
     let mut created_controls = Vec::new();
+    let profile_names = saved_profile_names(initial, &loaded_profile_name);
     let set_font = |hwnd: HWND| unsafe {
         SendMessageW(
             hwnd,
@@ -281,21 +295,7 @@ fn create_controls(
             }
             .unwrap_or_default();
             set_font(cb);
-            if let Some(profiles) = initial["proxyProfiles"].as_object() {
-                profile_names.extend(profiles.keys().cloned());
-            }
-            if !profile_names.contains(&loaded_profile_name) {
-                profile_names.push(loaded_profile_name.clone());
-            }
-            for (index, name) in profile_names.iter().enumerate() {
-                let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-                unsafe {
-                    SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(wide.as_ptr() as isize)));
-                    if name == &loaded_profile_name {
-                        SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(index)), None);
-                    }
-                }
-            }
+            fill_profile_combo(cb, &profile_names, &loaded_profile_name);
             unsafe {
                 SendMessageW(cb, CB_LIMITTEXT, Some(WPARAM(60)), None);
             }
@@ -424,6 +424,31 @@ fn create_controls(
     .unwrap_or_default();
     set_font(hint);
 
+    let delete_btn = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Удалить профиль"),
+            WINDOW_STYLE(
+                WS_CHILD.0
+                    | WS_VISIBLE.0
+                    | WS_TABSTOP.0
+                    | BS_PUSHBUTTON as u32
+                    | BS_OWNERDRAW as u32,
+            ),
+            scale(20),
+            scale(566),
+            scale(150),
+            scale(32),
+            Some(dlg),
+            Some(HMENU(ID_DELETE_PROFILE as *mut _)),
+            Some(hinstance),
+            None,
+        )
+    }
+    .unwrap_or_default();
+    set_font(delete_btn);
+
     let save_btn = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -481,6 +506,35 @@ fn create_controls(
     dialog_state.clear_pwd = chk;
     drop(dialog_state);
     update_protocol_fields(state, false);
+}
+
+fn saved_profile_names(settings: &Value, shown: &str) -> Vec<String> {
+    let mut names: Vec<String> = settings["proxyProfiles"]
+        .as_object()
+        .map(|profiles| profiles.keys().cloned().collect())
+        .unwrap_or_default();
+    if !names.iter().any(|name| name == shown) {
+        names.push(shown.to_owned());
+    }
+    names
+}
+
+fn fill_profile_combo(combo: HWND, names: &[String], shown: &str) {
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, None, None);
+        for (index, name) in names.iter().enumerate() {
+            let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+            if name == shown {
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+            }
+        }
+    }
 }
 
 fn update_protocol_fields(state: &RefCell<DlgState>, manual: bool) {
@@ -655,6 +709,9 @@ fn set_dialog_save_buttons_enabled(dialog_hwnd: HWND, enabled: bool) {
         if let Ok(cancel_btn) = GetDlgItem(Some(dialog_hwnd), ID_CANCEL as i32) {
             let _ = EnableWindow(cancel_btn, enabled);
         }
+        if let Ok(delete_btn) = GetDlgItem(Some(dialog_hwnd), ID_DELETE_PROFILE as i32) {
+            let _ = EnableWindow(delete_btn, enabled);
+        }
     }
 }
 
@@ -662,6 +719,132 @@ fn is_save_in_progress(dialog_hwnd: HWND) -> bool {
     unsafe {
         GetDlgItem(Some(dialog_hwnd), ID_SAVE as i32)
             .is_ok_and(|save_btn| !IsWindowEnabled(save_btn).as_bool())
+    }
+}
+
+/// What the delete button does with the name in the profile field.
+fn deletion_command(settings: &Value, name: &str) -> Result<Command, String> {
+    let version = settings["settingsVersion"]
+        .as_u64()
+        .ok_or("Откройте настройки ещё раз после запуска службы.")?;
+    if settings["proxyProfiles"].get(name).is_none() {
+        return Err("Выберите сохранённый профиль из списка.".into());
+    }
+    if settings["activeProfile"].as_str() == Some(name) {
+        return Err(format!(
+            "Профиль «{name}» сейчас выбран. Сначала выберите другой профиль в главном окне или в меню трея."
+        ));
+    }
+    Ok(Command::DeleteProfile {
+        name: name.to_owned(),
+        version,
+    })
+}
+
+fn delete_clicked(state: &RefCell<DlgState>) {
+    let Ok((dialog_hwnd, settings, combo)) = state.try_borrow().map(|dialog_state| {
+        (
+            dialog_state.hwnd,
+            dialog_state.initial.clone(),
+            dialog_state.control("activeProfile"),
+        )
+    }) else {
+        return;
+    };
+    if is_save_in_progress(dialog_hwnd) {
+        return;
+    }
+    let name = read_hwnd_text(combo);
+    let command = match deletion_command(&settings, &name) {
+        Ok(command) => command,
+        Err(message) => return show_dialog_error(dialog_hwnd, &message),
+    };
+    let question: Vec<u16> =
+        format!("Удалить профиль «{name}» вместе с сохранённым паролем? Вернуть его нельзя.")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+    let answer = unsafe {
+        MessageBoxW(
+            Some(dialog_hwnd),
+            PCWSTR(question.as_ptr()),
+            w!("Настройки"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    set_dialog_save_buttons_enabled(dialog_hwnd, false);
+    spawn_request(dialog_hwnd, WM_DELETE_DONE, move || {
+        let mut client = PipeClient::connect_command_only()?;
+        match client.request(command)? {
+            Reply::Settings { settings } => Ok(settings),
+            _ => Err("Служба вернула неожиданный ответ.".to_owned()),
+        }
+    });
+}
+
+/// Shows the profiles that are left. Other fields the user has edited stay in the dialog.
+fn apply_deleted_profile(state: &RefCell<DlgState>, settings: &Value) {
+    let Ok((combo, names, shown)) = state.try_borrow_mut().map(|mut dialog_state| {
+        for key in ["activeProfile", "proxyProfiles", "settingsVersion"] {
+            dialog_state.initial[key] = settings[key].clone();
+        }
+        let shown = settings["activeProfile"]
+            .as_str()
+            .unwrap_or(MAIN_PROFILE)
+            .to_owned();
+        dialog_state.profile_names = saved_profile_names(settings, &shown);
+        dialog_state.saved_ok.set(true);
+        (
+            dialog_state.control("activeProfile"),
+            dialog_state.profile_names.clone(),
+            shown,
+        )
+    }) else {
+        return;
+    };
+    fill_profile_combo(combo, &names, &shown);
+    select_profile(state, combo);
+    unsafe {
+        let _ = SetFocus(Some(combo));
+    }
+}
+
+/// Runs `job` off the UI thread and posts its boxed result to the dialog.
+fn spawn_request<T: Send + 'static>(
+    dialog_hwnd: HWND,
+    done_message: u32,
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) {
+    let hwnd_raw = dialog_hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let boxed = Box::into_raw(Box::new(job()));
+        if unsafe {
+            PostMessageW(
+                Some(HWND(hwnd_raw as _)),
+                done_message,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            )
+        }
+        .is_err()
+        {
+            unsafe { drop(Box::from_raw(boxed)) };
+        }
+    });
+}
+
+fn show_dialog_error(dialog_hwnd: HWND, message: &str) {
+    let wide: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            Some(dialog_hwnd),
+            PCWSTR(wide.as_ptr()),
+            w!("Настройки"),
+            MB_OK | MB_ICONWARNING,
+        );
     }
 }
 
@@ -753,36 +936,12 @@ fn save_clicked(state: &RefCell<DlgState>) {
     match prepared {
         Ok(command) => {
             set_dialog_save_buttons_enabled(dialog_hwnd, false);
-            let hwnd_raw = dialog_hwnd.0 as usize;
-            std::thread::spawn(move || {
-                let outcome = PipeClient::connect_command_only()
-                    .and_then(|mut client| client.request(command).map(|_| ()));
-                let boxed = Box::into_raw(Box::new(outcome));
-                if unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd_raw as _)),
-                        WM_SAVE_DONE,
-                        WPARAM(0),
-                        LPARAM(boxed as isize),
-                    )
-                }
-                .is_err()
-                {
-                    unsafe { drop(Box::from_raw(boxed)) };
-                }
+            spawn_request(dialog_hwnd, WM_SAVE_DONE, move || {
+                PipeClient::connect_command_only()
+                    .and_then(|mut client| client.request(command).map(|_| ()))
             });
         }
-        Err(msg) => {
-            let wmsg: Vec<u16> = msg.encode_utf16().chain([0]).collect();
-            unsafe {
-                MessageBoxW(
-                    Some(dialog_hwnd),
-                    PCWSTR(wmsg.as_ptr()),
-                    w!("Настройки"),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
-        }
+        Err(message) => show_dialog_error(dialog_hwnd, &message),
     }
 }
 
@@ -887,7 +1046,7 @@ unsafe extern "system" fn dlg_proc(
         }
         WM_COMMAND => {
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            let id = (wparam.0 & 0xFFFF) as isize;
+            let id = keyboard_target((wparam.0 & 0xFFFF) as isize);
             if id == ID_TYPE && notify == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE {
                 update_protocol_fields(state, true);
                 return LRESULT(0);
@@ -904,9 +1063,15 @@ unsafe extern "system" fn dlg_proc(
                 save_clicked(state);
                 return LRESULT(0);
             }
+            if id == ID_DELETE_PROFILE {
+                delete_clicked(state);
+                return LRESULT(0);
+            }
             if id == ID_CANCEL {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+                if !is_save_in_progress(hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -933,18 +1098,19 @@ unsafe extern "system" fn dlg_proc(
                         let _ = DestroyWindow(hwnd);
                     }
                 }
-                Err(msg) => {
+                Err(message) => {
                     set_dialog_save_buttons_enabled(hwnd, true);
-                    let wmsg: Vec<u16> = msg.encode_utf16().chain([0]).collect();
-                    unsafe {
-                        MessageBoxW(
-                            Some(hwnd),
-                            PCWSTR(wmsg.as_ptr()),
-                            w!("Настройки"),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
+                    show_dialog_error(hwnd, &message);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_DELETE_DONE => {
+            let outcome = *unsafe { Box::from_raw(lparam.0 as *mut Result<Value, String>) };
+            set_dialog_save_buttons_enabled(hwnd, true);
+            match outcome {
+                Ok(settings) => apply_deleted_profile(state, &settings),
+                Err(message) => show_dialog_error(hwnd, &message),
             }
             LRESULT(0)
         }
@@ -961,6 +1127,21 @@ unsafe extern "system" fn dlg_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// `IsDialogMessageW` turns Enter into `IDOK` and Escape into `IDCANCEL`. Owner-drawn buttons are
+/// never the default one for it, so Enter on a focused button has to press that button.
+fn keyboard_target(command_id: isize) -> isize {
+    if command_id == IDCANCEL.0 as isize {
+        return ID_CANCEL;
+    }
+    if command_id != IDOK.0 as isize {
+        return command_id;
+    }
+    match unsafe { GetDlgCtrlID(GetFocus()) } as isize {
+        focused @ (ID_CANCEL | ID_DELETE_PROFILE) => focused,
+        _ => ID_SAVE,
     }
 }
 
@@ -1016,9 +1197,4 @@ pub(crate) fn colorref(rgb: u32) -> COLORREF {
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
     COLORREF((b << 16) | (g << 8) | r)
-}
-
-#[allow(dead_code)]
-fn _keep_text_primary() -> u32 {
-    TEXT_PRIMARY
 }

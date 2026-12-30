@@ -138,6 +138,22 @@ pub fn remove_cleared_legacy_password(machine: &Machine, path: &Path) -> io::Res
     if cleared { delete_secret(path) } else { Ok(()) }
 }
 
+/// After a profile is deleted, `secret.bin` may still hold its password: the first profile takes a
+/// copy of that file. The file stays only while one of the remaining profiles has the same copy.
+pub fn remove_orphaned_legacy_password(machine: &Machine, path: &Path) -> io::Result<()> {
+    let blob = match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let in_use = machine.profiles.selected().is_none()
+        || machine
+            .profiles
+            .entries
+            .values()
+            .any(|profile| profile.protected.as_deref() == Some(blob.as_slice()));
+    if in_use { Ok(()) } else { delete_secret(path) }
+}
+
 fn write_active_secret(
     machine: &mut Machine,
     secret_path: &Path,
@@ -278,6 +294,42 @@ mod tests {
         delete_secret(&secret_path).unwrap();
         assert_eq!(read_secret(&secret_path).unwrap(), None);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_the_last_owner_of_the_legacy_password_removes_its_file() {
+        let dir = temp_dir("orphan");
+        let secret_path = dir.join("secret.bin");
+        let machine = settings::read_machine(
+            &serde_json::to_vec(&json!({
+                "settingsVersion": 3, "ownerSid": SID, "proxyHost": "192.0.2.1",
+                "profiles": {"active": "Work", "entries": {
+                    "Work": {"proxyHost": "192.0.2.1", "proxyType": "http", "proxyPort": 8080,
+                        "proxyUser": "", "expectedExitIp": null, "protected": [9, 9]},
+                    "мейн": {"proxyHost": "192.0.2.2", "proxyType": "http", "proxyPort": 8080,
+                        "proxyUser": "", "expectedExitIp": null, "protected": [1, 2, 3]}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&secret_path, [1, 2, 3]).unwrap();
+        remove_orphaned_legacy_password(&machine, &secret_path).unwrap();
+        assert!(secret_path.exists());
+        let after = crate::profiles::delete(&machine, settings::MAIN_PROFILE, 3).unwrap();
+        remove_orphaned_legacy_password(&after, &secret_path).unwrap();
+        assert!(!secret_path.exists());
+        remove_orphaned_legacy_password(&after, &secret_path).unwrap();
+
+        // Without saved profiles the file is the only copy of the password.
+        let single = settings::read_machine(
+            &serde_json::to_vec(&json!({"settingsVersion": 1, "ownerSid": SID})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&secret_path, [1, 2, 3]).unwrap();
+        remove_orphaned_legacy_password(&single, &secret_path).unwrap();
+        assert!(secret_path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

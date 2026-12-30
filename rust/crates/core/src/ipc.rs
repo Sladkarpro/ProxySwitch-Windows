@@ -152,6 +152,11 @@ pub enum Command {
         activate: bool,
         version: u64,
     },
+    /// Forgets a saved profile and its password. The active profile cannot be deleted.
+    DeleteProfile {
+        name: String,
+        version: u64,
+    },
     SaveBypassDomains {
         domains: Vec<String>,
         version: u64,
@@ -543,6 +548,10 @@ mod tests {
             Command::SaveSettings {
                 settings: json!({"proxyHost": "192.0.2.10", "proxyPort": "8080"}),
             },
+            Command::DeleteProfile {
+                name: "Работа".into(),
+                version: 2,
+            },
             Command::SaveBypassDomains {
                 domains: vec!["portal.example.org".into()],
                 version: 2,
@@ -758,6 +767,10 @@ mod tests {
             Command::Disconnect,
             Command::Connect {
                 mode: ConnectMode::Normal,
+            },
+            Command::DeleteProfile {
+                name: "Работа".into(),
+                version: 2,
             },
             Command::Journal {
                 event: ClientEvent::FeedbackMark,
