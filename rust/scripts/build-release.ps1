@@ -64,7 +64,7 @@ foreach ($item in $Artifacts) {
 }
 
 $manifest = [ordered]@{
-    version        = '0.1.0-beta.18'
+    version        = '0.1.0-beta.19'
     singBoxVersion = $PinnedSingBoxVersion
     builtAtUtc     = (Get-Date).ToUniversalTime().ToString('o')
     files          = $FileHashes

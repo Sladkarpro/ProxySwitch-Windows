@@ -5,6 +5,25 @@ foreach ($name in 'Install-VerifiedFiles','Wait-ProxySwitchControl','Backup-Prox
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 
+Describe 'Importing legacy settings' {
+    It 'imports only when neither machine settings nor their backup exist' {
+        $migration = $ast.Find({
+            param($n)
+            $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text -like '*import-settings*'
+        }, $true)
+        $shouldImport = [scriptblock]::Create($migration.Clauses[0].Item1.Extent.Text)
+        $machineSettings = Join-Path $TestDrive 'settings.json'
+        $legacySettings = Join-Path $TestDrive 'legacy.json'
+        & $shouldImport | Should Be $false
+        [IO.File]::WriteAllText($legacySettings, 'legacy')
+        & $shouldImport | Should Be $true
+        [IO.File]::WriteAllText("$machineSettings.bak", 'backup')
+        & $shouldImport | Should Be $false
+        [IO.File]::Move("$machineSettings.bak", $machineSettings)
+        & $shouldImport | Should Be $false
+    }
+}
+
 Describe 'Confirming the first protected boot during installation' {
     It 'waits for both a responsive service and a verified boot policy' {
         $script:bootChecks = 0

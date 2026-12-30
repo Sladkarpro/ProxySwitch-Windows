@@ -249,7 +249,9 @@ Set-Acl -LiteralPath $migrationPath -AclObject $migAcl
 $svcExe = Join-Path $InstallDir 'proxyswitch-svc.exe'
 $machineSettings = Join-Path $DataDir 'settings.json'
 $legacySettings = Join-Path $LegacyRoot 'private\settings.json'
-if ((-not (Test-Path -LiteralPath $machineSettings)) -and (Test-Path -LiteralPath $legacySettings)) {
+if ((-not (Test-Path -LiteralPath $machineSettings)) -and
+    (-not (Test-Path -LiteralPath "$machineSettings.bak")) -and
+    (Test-Path -LiteralPath $legacySettings)) {
     & $svcExe import-settings $legacySettings --owner-sid $OwnerSid
     if ($LASTEXITCODE -ne 0) {
         throw "Не удалось перенести настройки: код выхода $LASTEXITCODE"

@@ -15,40 +15,51 @@ pub fn load_machine(path: &Path) -> Result<Machine, SettingsError> {
 
 pub fn save_machine(path: &Path, machine: &Machine) -> io::Result<()> {
     let bytes = settings::write_machine(machine);
-    write_atomic(path, &bytes)?;
-    keep_backup(path, &bytes);
-    Ok(())
-}
-
-/// The copy always equals the last save, so it holds no password that the user deleted.
-fn keep_backup(path: &Path, bytes: &[u8]) {
     let backup = suffixed(path, ".bak");
-    if write_atomic(&backup, bytes).is_err() {
-        let _ = std::fs::remove_file(&backup);
+    let previous = match std::fs::read(&backup) {
+        Ok(previous) => {
+            std::fs::remove_file(&backup)?;
+            Some(previous)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Err(error) = write_atomic(path, &bytes) {
+        if let Some(previous) = previous {
+            let _ = write_atomic(&backup, &previous);
+        }
+        return Err(error);
     }
+    let _ = write_atomic(&backup, &bytes);
+    Ok(())
 }
 
 /// Reads the settings when the service starts; `None` when there are none to restore.
 /// An unreadable file is an error: starting without it would drop every profile at the next save.
 pub fn load_or_restore_machine(path: &Path) -> Result<Option<Machine>, String> {
-    let bytes = match read_patiently(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let backup = suffixed(path, ".bak");
+    let damaged = match read_patiently(path) {
+        Ok(bytes) => {
+            if let Ok(machine) = settings::read_machine(&bytes) {
+                if std::fs::read(&backup).as_deref().ok() != Some(bytes.as_slice()) {
+                    let _ = write_atomic(&backup, &bytes);
+                }
+                return Ok(Some(machine));
+            }
+            let _ = std::fs::copy(path, suffixed(path, ".damaged"));
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("Не удалось прочитать {}: {e}", path.display())),
     };
-    let backup = suffixed(path, ".bak");
-    if let Ok(machine) = settings::read_machine(&bytes) {
-        if !backup.exists() {
-            keep_backup(path, &bytes);
-        }
-        return Ok(Some(machine));
-    }
-    // A failed copy must not keep the service down: the content is damaged anyway.
-    let _ = std::fs::copy(path, suffixed(path, ".damaged"));
-    let Ok(machine) = load_machine(&backup) else {
-        return Ok(None);
+    let bytes = match read_patiently(&backup) {
+        Ok(bytes) => bytes,
+        Err(e) if !damaged && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Не удалось прочитать {}: {e}", backup.display())),
     };
-    write_atomic(path, &settings::write_machine(&machine))
+    let machine = settings::read_machine(&bytes)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", backup.display()))?;
+    write_atomic(path, &bytes)
         .map_err(|e| format!("Не удалось восстановить {}: {e}", path.display()))?;
     Ok(Some(machine))
 }
@@ -208,21 +219,6 @@ pub fn remove_orphaned_legacy_password(machine: &Machine, path: &Path) -> io::Re
     if in_use { Ok(()) } else { delete_secret(path) }
 }
 
-fn write_active_secret(
-    machine: &mut Machine,
-    secret_path: &Path,
-    password: Option<&Secret>,
-) -> io::Result<()> {
-    if let Some(profile) = machine.profiles.entries.get_mut(&machine.profiles.active) {
-        profile.protected = password.map(protect_password).transpose()?;
-        Ok(())
-    } else if let Some(password) = password {
-        save_secret(secret_path, password)
-    } else {
-        delete_secret(secret_path)
-    }
-}
-
 pub fn update_password(
     machine: &Machine,
     settings_path: &Path,
@@ -230,12 +226,44 @@ pub fn update_password(
     password: Option<&Secret>,
 ) -> Result<Machine, String> {
     let mut next = machine.clone();
-    write_active_secret(&mut next, secret_path, password)
-        .map_err(|e| format!("Не удалось обновить пароль: {e}"))?;
     next.settings_version += 1;
     next.password_migration_pending = false;
-    save_machine(settings_path, &next)
-        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+    if let Some(profile) = next.profiles.entries.get_mut(&next.profiles.active) {
+        profile.protected = password
+            .map(protect_password)
+            .transpose()
+            .map_err(|e| format!("Не удалось обновить пароль: {e}"))?;
+        save_machine(settings_path, &next)
+            .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+        return Ok(next);
+    }
+    let previous = match std::fs::read(secret_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Не удалось прочитать прежний пароль: {e}")),
+    };
+    match password {
+        Some(secret) => save_secret(secret_path, secret),
+        None => delete_secret(secret_path),
+    }
+    .map_err(|e| format!("Не удалось обновить пароль: {e}"))?;
+    let result = read_secret(secret_path)
+        .map_err(|e| format!("Не удалось повторно прочитать пароль службы: {e}"))
+        .and_then(|verified| {
+            if verified.as_ref().map(Secret::expose) != password.map(Secret::expose) {
+                return Err("Проверка сохранённого пароля не совпала.".into());
+            }
+            save_machine(settings_path, &next)
+                .map_err(|e| format!("Не удалось сохранить настройки: {e}"))
+        });
+    if let Err(error) = result {
+        match previous {
+            Some(bytes) => write_atomic(secret_path, &bytes),
+            None => delete_secret(secret_path),
+        }
+        .map_err(|e| format!("{error}. Не удалось восстановить прежний пароль: {e}"))?;
+        return Err(error);
+    }
     Ok(next)
 }
 
@@ -250,13 +278,15 @@ pub fn migrate_secret(
     if !machine.password_migration_pending {
         return Ok(machine);
     }
-    write_active_secret(&mut machine, secret_path, Some(secret))
-        .map_err(|e| format!("Не удалось сохранить пароль службы: {e}"))?;
-    if machine.profiles.selected().is_some() {
-        save_machine(settings_path, &machine)
-            .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
-        machine = load_machine(settings_path).map_err(|e| e.to_string())?;
-    }
+    let Some(profile) = machine.profiles.entries.get_mut(&machine.profiles.active) else {
+        return update_password(&machine, settings_path, secret_path, Some(secret));
+    };
+    profile.protected = Some(
+        protect_password(secret).map_err(|e| format!("Не удалось сохранить пароль службы: {e}"))?,
+    );
+    save_machine(settings_path, &machine)
+        .map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+    machine = load_machine(settings_path).map_err(|e| e.to_string())?;
     let verified = crate::profiles::active_password(&machine, secret_path)
         .map_err(|e| format!("Не удалось повторно прочитать пароль службы: {e}"))?;
     if verified.as_ref().map(Secret::expose) != Some(secret.expose()) {
@@ -282,7 +312,30 @@ pub fn import_legacy_settings(
         settings: parsed,
         password_blob,
     } = settings::read_legacy(&bytes).map_err(|e| e.to_string())?;
-    let existing = load_machine(settings_path).ok();
+    let existing = match std::fs::read(settings_path) {
+        Ok(bytes) => Some(settings::read_machine(&bytes).map_err(|e| e.to_string())?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if suffixed(settings_path, ".bak")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Сначала восстановите настройки из резервной копии.".into());
+            }
+            None
+        }
+        Err(e) => {
+            return Err(format!(
+                "Не удалось прочитать {}: {e}",
+                settings_path.display()
+            ));
+        }
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|m| !m.profiles.entries.is_empty())
+    {
+        return Err("Импорт отменён, чтобы не удалить сохранённые профили.".into());
+    }
     let existing_version = existing.as_ref().map_or(0, |m| m.settings_version);
     let bypass_domains = existing.map(|m| m.bypass_domains).unwrap_or_default();
     let machine = Machine {
@@ -348,6 +401,63 @@ mod tests {
         delete_secret(&secret_path).unwrap();
         assert_eq!(read_secret(&secret_path).unwrap(), None);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_import_preserves_profiles_and_their_only_recoverable_copy() {
+        let dir = temp_dir("import-profiles");
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        let legacy = dir.join("legacy.json");
+        std::fs::write(&legacy, br#"{"proxyHost":"192.0.2.10"}"#).unwrap();
+        let saved = machine_with_profile();
+        save_machine(&path, &saved).unwrap();
+        assert!(import_legacy_settings(&legacy, &path, SID).is_err());
+        assert_eq!(load_machine(&path).unwrap(), saved);
+        std::fs::remove_file(&path).unwrap();
+        assert!(import_legacy_settings(&legacy, &path, SID).is_err());
+        assert!(!path.exists());
+        assert_eq!(load_machine(&backup).unwrap(), saved);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(import_legacy_settings(&legacy, &path, SID).is_err());
+        assert_eq!(load_machine(&backup).unwrap(), saved);
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(saved)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_settings_save_rolls_back_legacy_password_changes_and_migration() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("password-rollback");
+        let settings = dir.join("settings.json");
+        let secret = dir.join("secret.bin");
+        let mut machine = machine_with_profile();
+        machine.profiles = Default::default();
+        machine.password_migration_pending = true;
+        save_machine(&settings, &machine).unwrap();
+        let holder = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("settings.json.bak"))
+            .unwrap();
+        let replacement = Secret::new("replacement".into());
+        assert!(migrate_secret(&secret, &settings, &replacement).is_err());
+        assert!(!secret.exists());
+        save_secret(&secret, &Secret::new("original".into())).unwrap();
+        let original = std::fs::read(&secret).unwrap();
+        for change in [None, Some(&replacement)] {
+            assert!(update_password(&machine, &settings, &secret, change).is_err());
+            assert_eq!(std::fs::read(&secret).unwrap(), original);
+        }
+        assert!(migrate_secret(&secret, &settings, &replacement).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), original);
+        assert_eq!(load_machine(&settings).unwrap(), machine);
+        drop(holder);
+        let migrated = migrate_secret(&secret, &settings, &replacement).unwrap();
+        assert!(!migrated.password_migration_pending);
+        assert_eq!(read_secret(&secret).unwrap(), Some(replacement));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -420,7 +530,55 @@ mod tests {
 
         std::fs::write(&path, b"{").unwrap();
         std::fs::remove_file(dir.join("settings.json.bak")).unwrap();
-        assert_eq!(load_or_restore_machine(&path), Ok(None));
+        assert!(load_or_restore_machine(&path).is_err());
+        std::fs::write(dir.join("settings.json.bak"), b"{").unwrap();
+        assert!(load_or_restore_machine(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_settings_are_restored_from_the_backup() {
+        let dir = temp_dir("missing");
+        let path = dir.join("settings.json");
+        let saved = machine_with_profile();
+        save_machine(&path, &saved).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(saved.clone())));
+        assert_eq!(load_machine(&path).unwrap(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_backup_cannot_undo_a_successful_save_or_cause_a_reset() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("locked-backup");
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        let saved = machine_with_profile();
+        save_machine(&path, &saved).unwrap();
+        let mut changed = saved.clone();
+        changed.profiles = Default::default();
+        let holder = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&backup)
+            .unwrap();
+        assert!(save_machine(&path, &changed).is_err());
+        assert_eq!(load_machine(&path).unwrap(), saved);
+        drop(holder);
+        let holder = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&backup)
+            .unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(load_or_restore_machine(&path).is_err());
+        drop(holder);
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(saved)));
+        save_machine(&path, &changed).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(changed)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -436,6 +594,10 @@ mod tests {
         assert_eq!(load_machine(&backup).unwrap(), machine);
 
         machine.profiles = Default::default();
+        write_atomic(&path, &settings::write_machine(&machine)).unwrap();
+        load_or_restore_machine(&path).unwrap();
+        assert_eq!(load_machine(&backup).unwrap(), machine);
+        machine.settings_version += 1;
         save_machine(&path, &machine).unwrap();
         assert_eq!(
             std::fs::read(&backup).unwrap(),
@@ -459,6 +621,13 @@ mod tests {
             .unwrap();
         assert!(load_machine(&path).is_err());
         assert!(update_settings(&path, SID, &json!({"proxyHost": "192.0.2.9"})).is_err());
+        let mut changed = machine.clone();
+        changed.profiles = Default::default();
+        assert!(save_machine(&path, &changed).is_err());
+        assert_eq!(
+            load_machine(&dir.join("settings.json.bak")).unwrap(),
+            machine
+        );
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(holder);

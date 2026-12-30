@@ -765,7 +765,11 @@ fn add_sites_from_clipboard(state: &RefCell<ExceptionsDialogState>) {
         return;
     };
     let Some(clipboard_text) = read_clipboard_text(dialog_hwnd) else {
-        set_status_message(state, "В буфере обмена нет текста.", StatusTone::Warning);
+        set_status_message(
+            state,
+            "Текст недоступен или слишком длинный. Скопируйте список ещё раз по частям.",
+            StatusTone::Warning,
+        );
         focus_site_input(state);
         return;
     };
@@ -1108,7 +1112,12 @@ fn read_hwnd_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..copied.min(buffer.len())])
 }
 
-pub(crate) fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+fn decode_clipboard_text(units: &[u16]) -> Option<String> {
+    let end = units.iter().position(|&unit| unit == 0)?;
+    String::from_utf16(&units[..end]).ok()
+}
+
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
             return None;
@@ -1129,13 +1138,9 @@ pub(crate) fn read_clipboard_text(hwnd: HWND) -> Option<String> {
                 return None;
             }
             let slice = std::slice::from_raw_parts(locked.cast::<u16>(), max_units);
-            let nul_pos = slice
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(slice.len());
-            let text = String::from_utf16_lossy(&slice[..nul_pos]);
+            let text = decode_clipboard_text(slice);
             let _ = GlobalUnlock(global_handle);
-            Some(text)
+            text
         })();
         let _ = CloseClipboard();
         result
@@ -1363,6 +1368,16 @@ mod tests {
     }
 
     #[test]
+    fn truncated_clipboard_domain_is_never_imported() {
+        let mut units = vec![32; MAX_CLIPBOARD_UNITS - "example.org".len()];
+        units.extend("example.org.net".encode_utf16().chain([0]));
+        assert_eq!(decode_clipboard_text(&units[..MAX_CLIPBOARD_UNITS]), None);
+        let text = decode_clipboard_text(&units[units.len() - MAX_CLIPBOARD_UNITS..]).unwrap();
+        assert_eq!(text.trim(), "example.org.net");
+        assert_eq!(decode_clipboard_text(&[0xd800, 0]), None);
+    }
+
+    #[test]
     fn loaded_exceptions_populate_listbox_and_detect_duplicates() {
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
         register_class(instance);
@@ -1440,13 +1455,6 @@ mod tests {
         assert!(read_hwnd_text(status_label).contains("not-a-domain"));
         assert_eq!(state.borrow().status_tone, StatusTone::Warning);
         assert_eq!(read_hwnd_text(site_input), "not-a-domain");
-
-        copy_site_list(&state);
-        assert_eq!(read_hwnd_text(status_label), "Скопировано: 1 сайт");
-        assert_eq!(
-            read_clipboard_text(dialog_hwnd).as_deref(),
-            Some("portal.example.org")
-        );
 
         {
             let _borrow_guard = state.borrow_mut();

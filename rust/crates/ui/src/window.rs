@@ -752,11 +752,18 @@ fn effective_refresh_ms(window_state: &WindowState, now: Millis) -> Option<u32> 
         verified_until(window_state).map(|expires_at| expires_at.saturating_sub(now) + 100);
     if !window_state.is_window_visible {
         // Nobody sees the window: wake up only when the tray icon or a notification is due.
+        let notice_due = window_state
+            .notifier
+            .due_in(now)
+            .filter(|_| window_state.notifications_enabled);
         let wake_ms = until_stale
             .filter(|_| is_connected)
             .into_iter()
-            .chain(window_state.notifier.due_in(now))
+            .chain(notice_due)
             .min()?;
+        if wake_ms == 0 && is_user_looking(window_state.hwnd) {
+            return Some(5_000);
+        }
         return Some(wake_ms.clamp(250, 60_000) as u32);
     }
     match window_state.view.phase {
@@ -879,10 +886,14 @@ fn recompute_view(window_state: &mut WindowState) {
         Link::Checking
     };
     let next_view = render(link, &local);
-    let notice = window_state.notifier.observe(link, &next_view, now);
-    if notice.is_some() && window_state.notifications_enabled && !is_user_looking(window_state.hwnd)
+    let can_notify = window_state.notifications_enabled && !is_user_looking(window_state.hwnd);
+    if let Some(notice) = window_state
+        .notifier
+        .observe(link, &next_view, now, can_notify)
     {
-        window_state.pending_notice = notice;
+        window_state.pending_notice = Some(notice);
+    } else if !can_notify {
+        window_state.pending_notice = None;
     }
     let tray_changed = window_state.view.phase != next_view.phase
         || window_state.view.title != next_view.title
@@ -2151,6 +2162,7 @@ fn handle_command(state: &RefCell<WindowState>, command_id: i32) {
         CMD_NOTIFICATIONS => {
             let Ok(enabled) = state.try_borrow_mut().map(|mut window_state| {
                 window_state.notifications_enabled ^= true;
+                recompute_view(&mut window_state);
                 window_state.notifications_enabled
             }) else {
                 return;

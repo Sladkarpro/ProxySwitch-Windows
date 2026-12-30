@@ -241,6 +241,12 @@ fn a_hidden_window_wakes_up_only_for_a_stale_check_or_a_due_notice() {
     see(&snapshot);
     let at_retrying = timer();
     let early_notice = state.borrow().pending_notice.clone();
+    state.borrow_mut().notifications_enabled = false;
+    recompute_view(&mut state.borrow_mut());
+    let while_muted = timer();
+    state.borrow_mut().notifications_enabled = true;
+    recompute_view(&mut state.borrow_mut());
+    let after_unmute = timer();
     see(&off);
     let after_off = timer();
     let hwnd = state.borrow().hwnd;
@@ -258,6 +264,8 @@ fn a_hidden_window_wakes_up_only_for_a_stale_check_or_a_due_notice() {
         "{at_retrying:?}"
     );
     assert_eq!(early_notice, None);
+    assert_eq!(while_muted, None);
+    assert!(after_unmute.is_some());
 }
 
 #[test]

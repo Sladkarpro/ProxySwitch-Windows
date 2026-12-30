@@ -32,7 +32,13 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    pub fn observe(&mut self, link: Link, view: &View, now: Millis) -> Option<Notice> {
+    pub fn observe(
+        &mut self,
+        link: Link,
+        view: &View,
+        now: Millis,
+        can_notify: bool,
+    ) -> Option<Notice> {
         match view.phase {
             Phase::Off => {
                 *self = Self::default();
@@ -45,7 +51,7 @@ impl Notifier {
                     ..Self::default()
                 };
                 // Without addresses: a notification may show on a lock screen or a shared one.
-                was_reported.then(|| Notice {
+                (was_reported && can_notify).then(|| Notice {
                     kind: NoticeKind::Restored,
                     title: "Соединение восстановлено".into(),
                     text: "Трафик снова идёт через выбранный сервер.".into(),
@@ -65,7 +71,7 @@ impl Notifier {
                 // A clock moved back must not postpone the notice.
                 let since = self.trouble_since.map_or(now, |since| since.min(now));
                 self.trouble_since = Some(since);
-                if self.reported || now - since < self.grace() {
+                if !can_notify || self.reported || now - since < self.grace() {
                     return None;
                 }
                 self.reported = true;
@@ -140,6 +146,7 @@ mod tests {
     struct Clock {
         notifier: Notifier,
         now: Millis,
+        can_notify: bool,
     }
 
     impl Clock {
@@ -147,6 +154,7 @@ mod tests {
             Self {
                 notifier: Notifier::default(),
                 now: START,
+                can_notify: true,
             }
         }
 
@@ -158,7 +166,8 @@ mod tests {
                 now: self.now,
                 offset_minutes: 180,
             };
-            self.notifier.observe(link, &render(link, &local), self.now)
+            self.notifier
+                .observe(link, &render(link, &local), self.now, self.can_notify)
         }
 
         fn verified(&mut self, after_ms: Millis) -> Option<Notice> {
@@ -177,6 +186,26 @@ mod tests {
 
     fn retrying() -> Snapshot {
         normal(Tunnel::Retrying { since: START })
+    }
+
+    #[test]
+    fn suppressed_breaks_only_report_if_they_are_still_ongoing() {
+        let mut clock = Clock::new();
+        clock.verified(0);
+        clock.can_notify = false;
+        clock.see(0, Link::Up(&retrying()));
+        assert_eq!(clock.see(LOST_AFTER_MS, Link::Up(&retrying())), None);
+        clock.can_notify = true;
+        assert_eq!(clock.verified(1), None);
+
+        clock.can_notify = false;
+        clock.see(0, Link::Up(&retrying()));
+        assert_eq!(clock.see(LOST_AFTER_MS, Link::Up(&retrying())), None);
+        clock.can_notify = true;
+        let notice = clock.see(1, Link::Up(&retrying())).unwrap();
+        assert_eq!(notice.kind, NoticeKind::Trouble);
+        assert_eq!(clock.notifier.due_in(clock.now), None);
+        assert_eq!(clock.verified(1).unwrap().kind, NoticeKind::Restored);
     }
 
     #[test]
