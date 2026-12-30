@@ -3,7 +3,8 @@ use crate::settings_dlg::{colorref, draw_dialog_button};
 use crate::theme::{BG_TOP, INPUT_BG, MINT, TEXT_PRIMARY, TEXT_SUBTLE};
 use proxyswitch_core::ipc::{Command, Reply};
 use proxyswitch_core::settings::{
-    ERR_BYPASS_LIMIT, MAX_BYPASS_DOMAINS, parse_bypass_domain_entries,
+    ERR_BYPASS_DOMAIN, ERR_BYPASS_LIMIT, MAX_BYPASS_DOMAINS, covering_bypass_domain,
+    describe_rejected_entries, split_bypass_domain_entries,
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -21,6 +22,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::SystemServices::SS_ENDELLIPSIS;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -44,6 +46,7 @@ const ID_PASTE_ADD: isize = 5003;
 const ID_SITE_LIST: isize = 5004;
 const ID_REMOVE_SITE: isize = 5005;
 const ID_CLOSE: isize = 5006;
+const ID_COPY_LIST: isize = 5007;
 const ID_OK_BUTTON: isize = 1;
 
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -51,6 +54,8 @@ const VK_RETURN_KEY: usize = 0x0D;
 const VK_ESCAPE_KEY: usize = 0x1B;
 const VK_DELETE_KEY: usize = 0x2E;
 const STATUS_WARN_COLOR: u32 = 0xFFC47E;
+/// Room for 200 domains of the greatest length with a scheme and a separator.
+const MAX_CLIPBOARD_UNITS: usize = 64 * 1024;
 
 const WM_EXCEPTIONS_READY: u32 = WM_APP + 31;
 
@@ -71,10 +76,17 @@ enum ExceptionsReply {
     Loaded(LoadedExceptions),
     Saved {
         outcome: Result<LoadedExceptions, String>,
-        success_message: String,
-        selected_domain: Option<String>,
-        clear_input: bool,
+        success: SaveSuccess,
     },
+}
+
+/// What the dialog shows after the service has accepted a new list.
+struct SaveSuccess {
+    message: String,
+    tone: StatusTone,
+    selected_domain: Option<String>,
+    /// New text of the input field; `None` leaves it alone.
+    input_text: Option<String>,
 }
 
 struct ExceptionsDialogState {
@@ -92,6 +104,7 @@ struct ExceptionsDialogState {
     list_title_label: HWND,
     site_list: HWND,
     remove_button: HWND,
+    copy_button: HWND,
     close_button: HWND,
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -156,6 +169,7 @@ pub fn show_exceptions_dialog(parent: HWND, hinstance: HINSTANCE, is_tunnel_acti
         list_title_label: HWND::default(),
         site_list: HWND::default(),
         remove_button: HWND::default(),
+        copy_button: HWND::default(),
         close_button: HWND::default(),
         bg_brush: unsafe { CreateSolidBrush(colorref(BG_TOP)) },
         input_brush: unsafe { CreateSolidBrush(colorref(INPUT_BG)) },
@@ -424,7 +438,7 @@ fn create_controls(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
             w!(""),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_ENDELLIPSIS.0),
             scale(20),
             scale(104),
             scale(500),
@@ -509,6 +523,31 @@ fn create_controls(
     .unwrap_or_default();
     apply_font(remove_button);
 
+    let copy_button = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Скопировать список"),
+            WINDOW_STYLE(
+                WS_CHILD.0
+                    | WS_VISIBLE.0
+                    | WS_TABSTOP.0
+                    | BS_PUSHBUTTON as u32
+                    | BS_OWNERDRAW as u32,
+            ),
+            scale(198),
+            scale(408),
+            scale(168),
+            scale(32),
+            Some(dialog_hwnd),
+            Some(HMENU(ID_COPY_LIST as *mut _)),
+            Some(hinstance),
+            None,
+        )
+    }
+    .unwrap_or_default();
+    apply_font(copy_button);
+
     let close_button = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -543,6 +582,7 @@ fn create_controls(
     dialog_state.list_title_label = list_title_label;
     dialog_state.site_list = site_list;
     dialog_state.remove_button = remove_button;
+    dialog_state.copy_button = copy_button;
     dialog_state.close_button = close_button;
 }
 
@@ -601,23 +641,18 @@ fn handle_async_reply(state: &RefCell<ExceptionsDialogState>) {
             }
             focus_site_input(state);
         }
-        ExceptionsReply::Saved {
-            outcome,
-            success_message,
-            selected_domain,
-            clear_input,
-        } => {
+        ExceptionsReply::Saved { outcome, success } => {
             match outcome {
                 Ok(loaded) => {
                     if let Ok(dialog_state) = state.try_borrow() {
                         dialog_state.has_saved_changes.set(true);
                     }
-                    apply_loaded_exceptions(state, loaded, selected_domain.as_deref());
-                    if clear_input {
-                        clear_site_input(state);
+                    apply_loaded_exceptions(state, loaded, success.selected_domain.as_deref());
+                    if let Some(text) = &success.input_text {
+                        set_site_input(state, text);
                     }
                     set_controls_busy(state, false);
-                    set_status_message(state, &success_message, StatusTone::Success);
+                    set_status_message(state, &success.message, success.tone);
                 }
                 Err(error_message) => {
                     set_controls_busy(state, false);
@@ -711,7 +746,7 @@ fn apply_loaded_exceptions(
             SendMessageW(site_list, LB_SETCURSEL, Some(WPARAM(position)), None);
         }
     }
-    sync_remove_button_enabled(state);
+    sync_list_buttons_enabled(state);
 }
 
 fn add_sites_from_input(state: &RefCell<ExceptionsDialogState>) {
@@ -737,16 +772,76 @@ fn add_sites_from_clipboard(state: &RefCell<ExceptionsDialogState>) {
     submit_raw_sites(state, &clipboard_text, false);
 }
 
-fn submit_raw_sites(state: &RefCell<ExceptionsDialogState>, raw_text: &str, clear_input: bool) {
-    let parsed_entries = match parse_bypass_domain_entries(raw_text) {
-        Ok(entries) => entries,
-        Err(error) => {
-            set_status_message(state, error.0, StatusTone::Warning);
-            focus_site_input(state);
-            return;
-        }
-    };
+/// What a pasted text changes in the list, before anything is sent to the service.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AdditionPlan {
+    updated: Vec<String>,
+    added: Vec<String>,
+    /// An entry the list needs no change for: the entry and the listed domain responsible for it.
+    known: Option<(String, String)>,
+    rejected: Vec<String>,
+}
 
+fn plan_addition(current: &[String], raw_text: &str) -> AdditionPlan {
+    let entries = split_bypass_domain_entries(raw_text);
+    let mut plan = AdditionPlan {
+        updated: current.to_vec(),
+        rejected: entries.rejected,
+        ..Default::default()
+    };
+    for entry in entries.domains {
+        let listed = plan
+            .updated
+            .iter()
+            .find(|domain| **domain == entry)
+            .cloned()
+            .or_else(|| covering_bypass_domain(&plan.updated, &entry).map(str::to_owned));
+        if let Some(listed) = listed {
+            plan.known.get_or_insert((entry, listed));
+        } else {
+            plan.updated.push(entry.clone());
+            plan.added.push(entry);
+        }
+    }
+    plan
+}
+
+impl AdditionPlan {
+    fn message(&self, is_tunnel_active: bool) -> (String, StatusTone) {
+        let mut parts = Vec::new();
+        match (self.added.as_slice(), &self.known) {
+            ([], Some((entry, listed))) if entry == listed => {
+                parts.push(format!("Уже в списке: {listed}"));
+            }
+            ([], Some((entry, listed))) => {
+                parts.push(format!("{entry} уже учтён правилом {listed}"));
+            }
+            ([], None) if self.rejected.is_empty() => parts.push(ERR_BYPASS_DOMAIN.into()),
+            ([], None) => {}
+            ([domain], _) => parts.push(format!("Добавлено: {domain}")),
+            (domains, _) => {
+                parts.push(format!("Добавлено: {}", format_site_count(domains.len())));
+            }
+        }
+        if !self.rejected.is_empty() {
+            parts.push(describe_rejected_entries(&self.rejected));
+        }
+        if self.added.is_empty() && self.known.is_none() && !self.rejected.is_empty() {
+            parts.push("Пример: portal.example.org".into());
+        }
+        if !self.added.is_empty() && is_tunnel_active {
+            parts.push("туннель обновляется".into());
+        }
+        let tone = match (self.rejected.is_empty(), self.added.is_empty(), &self.known) {
+            (false, ..) | (_, true, None) => StatusTone::Warning,
+            (true, false, _) => StatusTone::Success,
+            (true, true, Some(_)) => StatusTone::Neutral,
+        };
+        (parts.join(" · "), tone)
+    }
+}
+
+fn submit_raw_sites(state: &RefCell<ExceptionsDialogState>, raw_text: &str, is_typed: bool) {
     let snapshot = {
         let Ok(dialog_state) = state.try_borrow() else {
             return;
@@ -757,50 +852,34 @@ fn submit_raw_sites(state: &RefCell<ExceptionsDialogState>, raw_text: &str, clea
         (
             dialog_state.hwnd,
             dialog_state.site_list,
-            dialog_state.domains.clone(),
+            plan_addition(&dialog_state.domains, raw_text),
             dialog_state.settings_version,
             dialog_state.is_tunnel_active,
         )
     };
-    let (dialog_hwnd, site_list, mut updated_domains, settings_version, is_tunnel_active) =
-        snapshot;
+    let (dialog_hwnd, site_list, plan, settings_version, is_tunnel_active) = snapshot;
+    let (message, tone) = plan.message(is_tunnel_active);
+    // What was not recognized stays in the field to be corrected.
+    let input_text = is_typed.then(|| plan.rejected.join(" "));
 
-    let mut newly_added = Vec::new();
-    for entry in parsed_entries {
-        if !updated_domains.contains(&entry) {
-            updated_domains.push(entry.clone());
-            newly_added.push(entry);
-        }
-    }
-
-    if newly_added.is_empty() {
-        if let Some(first_existing) = parse_bypass_domain_entries(raw_text)
-            .ok()
-            .and_then(|list| list.into_iter().next())
-        {
-            if let Some(existing_index) = updated_domains
-                .iter()
-                .position(|domain| domain == &first_existing)
-            {
+    if plan.added.is_empty() {
+        if let Some((_, listed)) = &plan.known {
+            if let Some(index) = plan.updated.iter().position(|domain| domain == listed) {
                 unsafe {
-                    SendMessageW(site_list, LB_SETCURSEL, Some(WPARAM(existing_index)), None);
+                    SendMessageW(site_list, LB_SETCURSEL, Some(WPARAM(index)), None);
                 }
-                sync_remove_button_enabled(state);
+                sync_list_buttons_enabled(state);
             }
-            set_status_message(
-                state,
-                &format!("Уже в списке: {first_existing}"),
-                StatusTone::Neutral,
-            );
+            if let Some(text) = &input_text {
+                set_site_input(state, text);
+            }
         }
-        if clear_input {
-            clear_site_input(state);
-        }
+        set_status_message(state, &message, tone);
         focus_site_input(state);
         return;
     }
 
-    if updated_domains.len() > MAX_BYPASS_DOMAINS {
+    if plan.updated.len() > MAX_BYPASS_DOMAINS {
         set_status_message(state, ERR_BYPASS_LIMIT, StatusTone::Warning);
         focus_site_input(state);
         return;
@@ -815,30 +894,35 @@ fn submit_raw_sites(state: &RefCell<ExceptionsDialogState>, raw_text: &str, clea
         return;
     };
 
-    let selected_domain = newly_added.last().cloned();
-    let suffix = if is_tunnel_active {
-        " · туннель обновляется"
-    } else {
-        ""
+    let success = SaveSuccess {
+        message,
+        tone,
+        selected_domain: plan.added.last().cloned(),
+        input_text,
     };
-    let success_message = if newly_added.len() == 1 {
-        format!("Добавлено: {}{suffix}", newly_added[0])
-    } else {
-        format!(
-            "Добавлено: {}{suffix}",
-            format_site_count(newly_added.len())
-        )
-    };
+    save_updated_domains(state, dialog_hwnd, plan.updated, version, success);
+}
 
-    save_updated_domains(
-        state,
-        dialog_hwnd,
-        updated_domains,
-        version,
-        success_message,
-        selected_domain,
-        clear_input,
-    );
+fn copy_site_list(state: &RefCell<ExceptionsDialogState>) {
+    let Ok((dialog_hwnd, domains)) = state
+        .try_borrow()
+        .map(|dialog_state| (dialog_state.hwnd, dialog_state.domains.clone()))
+    else {
+        return;
+    };
+    if domains.is_empty() {
+        return;
+    }
+    if crate::window::copy_text_to_clipboard(dialog_hwnd, &domains.join("\r\n")) {
+        let message = format!("Скопировано: {}", format_site_count(domains.len()));
+        set_status_message(state, &message, StatusTone::Success);
+    } else {
+        set_status_message(
+            state,
+            "Буфер обмена занят другой программой. Повторите ещё раз.",
+            StatusTone::Warning,
+        );
+    }
 }
 
 fn remove_selected_site(state: &RefCell<ExceptionsDialogState>) {
@@ -886,17 +970,14 @@ fn remove_selected_site(state: &RefCell<ExceptionsDialogState>) {
     } else {
         ""
     };
-    let success_message = format!("Удалено: {removed_domain}{suffix}");
+    let success = SaveSuccess {
+        message: format!("Удалено: {removed_domain}{suffix}"),
+        tone: StatusTone::Success,
+        selected_domain: next_selected,
+        input_text: None,
+    };
 
-    save_updated_domains(
-        state,
-        dialog_hwnd,
-        updated_domains,
-        version,
-        success_message,
-        next_selected,
-        false,
-    );
+    save_updated_domains(state, dialog_hwnd, updated_domains, version, success);
 }
 
 fn save_updated_domains(
@@ -904,9 +985,7 @@ fn save_updated_domains(
     dialog_hwnd: HWND,
     updated_domains: Vec<String>,
     version: u64,
-    success_message: String,
-    selected_domain: Option<String>,
-    clear_input: bool,
+    success: SaveSuccess,
 ) {
     set_controls_busy(state, true);
     set_status_message(state, "Сохраняем исключения…", StatusTone::Neutral);
@@ -922,12 +1001,7 @@ fn save_updated_domains(
                 _ => Err("Служба вернула неожиданный ответ.".into()),
             }
         });
-        ExceptionsReply::Saved {
-            outcome,
-            success_message,
-            selected_domain,
-            clear_input,
-        }
+        ExceptionsReply::Saved { outcome, success }
     });
     if let Err(error_message) = result {
         set_controls_busy(state, false);
@@ -936,50 +1010,54 @@ fn save_updated_domains(
 }
 
 fn set_controls_busy(state: &RefCell<ExceptionsDialogState>, is_busy: bool) {
-    let Ok((site_input, add_button, paste_button, site_list, remove_button, close_button)) =
-        state.try_borrow().map(|dialog_state| {
-            (
+    let Ok((always, on_list)) = state.try_borrow().map(|dialog_state| {
+        (
+            [
                 dialog_state.site_input,
                 dialog_state.add_button,
                 dialog_state.paste_button,
                 dialog_state.site_list,
-                dialog_state.remove_button,
                 dialog_state.close_button,
+            ],
+            [dialog_state.remove_button, dialog_state.copy_button],
+        )
+    }) else {
+        return;
+    };
+    for control in always {
+        unsafe {
+            let _ = EnableWindow(control, !is_busy);
+        }
+    }
+    if is_busy {
+        for control in on_list {
+            unsafe {
+                let _ = EnableWindow(control, false);
+            }
+        }
+    } else {
+        sync_list_buttons_enabled(state);
+    }
+}
+
+fn sync_list_buttons_enabled(state: &RefCell<ExceptionsDialogState>) {
+    let Ok((site_list, remove_button, copy_button, has_sites, is_busy)) =
+        state.try_borrow().map(|dialog_state| {
+            (
+                dialog_state.site_list,
+                dialog_state.remove_button,
+                dialog_state.copy_button,
+                !dialog_state.domains.is_empty(),
+                dialog_state.pending.is_some(),
             )
         })
     else {
         return;
     };
-    let is_enabled = !is_busy;
-    unsafe {
-        let _ = EnableWindow(site_input, is_enabled);
-        let _ = EnableWindow(add_button, is_enabled);
-        let _ = EnableWindow(paste_button, is_enabled);
-        let _ = EnableWindow(site_list, is_enabled);
-        let _ = EnableWindow(close_button, is_enabled);
-    }
-    if is_busy {
-        unsafe {
-            let _ = EnableWindow(remove_button, false);
-        }
-    } else {
-        sync_remove_button_enabled(state);
-    }
-}
-
-fn sync_remove_button_enabled(state: &RefCell<ExceptionsDialogState>) {
-    let Ok((site_list, remove_button, is_busy)) = state.try_borrow().map(|dialog_state| {
-        (
-            dialog_state.site_list,
-            dialog_state.remove_button,
-            dialog_state.pending.is_some(),
-        )
-    }) else {
-        return;
-    };
     let has_selection = unsafe { SendMessageW(site_list, LB_GETCURSEL, None, None) }.0 >= 0;
     unsafe {
         let _ = EnableWindow(remove_button, !is_busy && has_selection);
+        let _ = EnableWindow(copy_button, !is_busy && has_sites);
     }
 }
 
@@ -997,13 +1075,14 @@ fn set_status_message(state: &RefCell<ExceptionsDialogState>, text: &str, tone: 
     }
 }
 
-fn clear_site_input(state: &RefCell<ExceptionsDialogState>) {
+fn set_site_input(state: &RefCell<ExceptionsDialogState>, text: &str) {
     if let Ok(site_input) = state
         .try_borrow()
         .map(|dialog_state| dialog_state.site_input)
     {
+        let wide_text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         unsafe {
-            let _ = SetWindowTextW(site_input, w!(""));
+            let _ = SetWindowTextW(site_input, PCWSTR(wide_text.as_ptr()));
         }
     }
 }
@@ -1041,7 +1120,7 @@ pub(crate) fn read_clipboard_text(hwnd: HWND) -> Option<String> {
             let data_handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
             let global_handle = HGLOBAL(data_handle.0);
             let byte_size = GlobalSize(global_handle);
-            let max_units = (byte_size / size_of::<u16>()).min(8192);
+            let max_units = (byte_size / size_of::<u16>()).min(MAX_CLIPBOARD_UNITS);
             if max_units == 0 {
                 return None;
             }
@@ -1161,7 +1240,7 @@ unsafe extern "system" fn exceptions_dlg_proc(
             let control_id = (wparam.0 & 0xFFFF) as isize;
             let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if control_id == ID_SITE_LIST && notify_code == LBN_SELCHANGE {
-                sync_remove_button_enabled(state);
+                sync_list_buttons_enabled(state);
                 return LRESULT(0);
             }
             if lparam.0 != 0 && notify_code != 0 {
@@ -1173,6 +1252,10 @@ unsafe extern "system" fn exceptions_dlg_proc(
             }
             if control_id == ID_PASTE_ADD {
                 add_sites_from_clipboard(state);
+                return LRESULT(0);
+            }
+            if control_id == ID_COPY_LIST {
+                copy_site_list(state);
                 return LRESULT(0);
             }
             if control_id == ID_REMOVE_SITE {
@@ -1233,6 +1316,53 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_list_keeps_the_good_sites_and_names_the_rest() {
+        let current = ["example.org".to_owned()];
+        let plan = |text| plan_addition(&current, text);
+        let message = |text| plan(text).message(false);
+
+        let mixed = plan("https://shop.example.net/a, localhost; portal.example.org EXAMPLE.ORG");
+        assert_eq!(mixed.updated, ["example.org", "shop.example.net"]);
+        assert_eq!(mixed.added, ["shop.example.net"]);
+        assert_eq!(mixed.rejected, ["localhost"]);
+        assert_eq!(
+            mixed.message(true),
+            (
+                "Добавлено: shop.example.net · Не распознано: localhost · туннель обновляется"
+                    .into(),
+                StatusTone::Warning
+            )
+        );
+        assert_eq!(
+            message("a.example.net b.example.net"),
+            ("Добавлено: 2 сайта".into(), StatusTone::Success)
+        );
+        assert_eq!(
+            message("example.org"),
+            ("Уже в списке: example.org".into(), StatusTone::Neutral)
+        );
+        assert_eq!(
+            message("portal.example.org"),
+            (
+                "portal.example.org уже учтён правилом example.org".into(),
+                StatusTone::Neutral
+            )
+        );
+        assert_eq!(
+            message("localhost"),
+            (
+                "Не распознано: localhost · Пример: portal.example.org".into(),
+                StatusTone::Warning
+            )
+        );
+        assert_eq!(
+            message("  "),
+            (ERR_BYPASS_DOMAIN.into(), StatusTone::Warning)
+        );
+        assert_eq!(plan("localhost").updated, current);
+    }
+
+    #[test]
     fn loaded_exceptions_populate_listbox_and_detect_duplicates() {
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
         register_class(instance);
@@ -1251,6 +1381,7 @@ mod tests {
             list_title_label: HWND::default(),
             site_list: HWND::default(),
             remove_button: HWND::default(),
+            copy_button: HWND::default(),
             close_button: HWND::default(),
             bg_brush: HBRUSH::default(),
             input_brush: HBRUSH::default(),
@@ -1306,8 +1437,16 @@ mod tests {
             SetWindowTextW(site_input, w!("not-a-domain")).unwrap();
         }
         add_sites_from_input(&state);
-        assert!(read_hwnd_text(status_label).contains("portal.example.org"));
+        assert!(read_hwnd_text(status_label).contains("not-a-domain"));
         assert_eq!(state.borrow().status_tone, StatusTone::Warning);
+        assert_eq!(read_hwnd_text(site_input), "not-a-domain");
+
+        copy_site_list(&state);
+        assert_eq!(read_hwnd_text(status_label), "Скопировано: 1 сайт");
+        assert_eq!(
+            read_clipboard_text(dialog_hwnd).as_deref(),
+            Some("portal.example.org")
+        );
 
         {
             let _borrow_guard = state.borrow_mut();

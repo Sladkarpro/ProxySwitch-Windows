@@ -394,24 +394,74 @@ pub fn parse_bypass_domain(raw_input: &str) -> Result<String, SettingsError> {
     Ok(normalized)
 }
 
-pub fn parse_bypass_domain_entries(raw_input: &str) -> Result<Vec<String>, SettingsError> {
-    let mut parsed_domains = Vec::new();
-    for token in raw_input.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';')) {
-        if token.is_empty() {
-            continue;
+/// Pasted text taken apart: what is a site and what is not, each without repeats and in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BypassEntries {
+    pub domains: Vec<String>,
+    pub rejected: Vec<String>,
+}
+
+pub fn split_bypass_domain_entries(raw_input: &str) -> BypassEntries {
+    let mut entries = BypassEntries::default();
+    for token in raw_input
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';'))
+        .filter(|token| !token.is_empty())
+    {
+        let (list, entry) = match parse_bypass_domain(token) {
+            Ok(domain) => (&mut entries.domains, domain),
+            Err(_) => (&mut entries.rejected, token.to_owned()),
+        };
+        if !list.contains(&entry) {
+            list.push(entry);
         }
-        let domain = parse_bypass_domain(token)?;
-        if !parsed_domains.contains(&domain) {
-            parsed_domains.push(domain);
-        }
     }
-    if parsed_domains.is_empty() {
-        return Err(SettingsError(ERR_BYPASS_DOMAIN));
+    entries
+}
+
+/// `Не распознано: a, b и ещё 3`, short enough for one line of a dialog.
+pub fn describe_rejected_entries(rejected: &[String]) -> String {
+    const SHOWN: usize = 2;
+    const MAX_CHARS: usize = 28;
+    let names: Vec<String> = rejected
+        .iter()
+        .take(SHOWN)
+        .map(|entry| {
+            if entry.chars().count() > MAX_CHARS {
+                entry.chars().take(MAX_CHARS - 1).chain(['…']).collect()
+            } else {
+                entry.clone()
+            }
+        })
+        .collect();
+    let rest = match rejected.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        count => format!(" и ещё {count}"),
+    };
+    format!("Не распознано: {}{rest}", names.join(", "))
+}
+
+/// The listed domain whose rule already covers `candidate` as its subdomain.
+pub fn covering_bypass_domain<'a>(domains: &'a [String], candidate: &str) -> Option<&'a str> {
+    domains.iter().map(String::as_str).find(|domain| {
+        candidate
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// All or nothing, for callers that have no place to show what was left out.
+pub fn parse_bypass_domain_entries(raw_input: &str) -> Result<Vec<String>, String> {
+    let entries = split_bypass_domain_entries(raw_input);
+    if !entries.rejected.is_empty() {
+        return Err(describe_rejected_entries(&entries.rejected));
     }
-    if parsed_domains.len() > MAX_BYPASS_DOMAINS {
-        return Err(SettingsError(ERR_BYPASS_LIMIT));
+    if entries.domains.is_empty() {
+        return Err(ERR_BYPASS_DOMAIN.into());
     }
-    Ok(parsed_domains)
+    if entries.domains.len() > MAX_BYPASS_DOMAINS {
+        return Err(ERR_BYPASS_LIMIT.into());
+    }
+    Ok(entries.domains)
 }
 
 pub fn normalize_bypass_domains(raw_domains: &[String]) -> Result<Vec<String>, SettingsError> {
@@ -917,6 +967,14 @@ mod tests {
             parsed,
             vec!["portal.example.org", "example.net", "example.com"]
         );
+        assert_eq!(
+            parse_bypass_domain_entries("example.org localhost, 203.0.113.42; localhost"),
+            Err("Не распознано: localhost, 203.0.113.42".into())
+        );
+        assert_eq!(
+            parse_bypass_domain_entries(" ,; "),
+            Err(ERR_BYPASS_DOMAIN.into())
+        );
         let over_limit: Vec<String> = (0..=MAX_BYPASS_DOMAINS)
             .map(|idx| format!("site{idx}.example.ru"))
             .collect();
@@ -924,6 +982,32 @@ mod tests {
             normalize_bypass_domains(&over_limit),
             Err(SettingsError(ERR_BYPASS_LIMIT))
         );
+    }
+
+    #[test]
+    fn a_bad_entry_does_not_hide_the_good_ones() {
+        let entries =
+            split_bypass_domain_entries("Сайты: example.org, 10.0.0.1\nexample.net example.org");
+        assert_eq!(entries.domains, ["example.org", "example.net"]);
+        assert_eq!(entries.rejected, ["Сайты:", "10.0.0.1"]);
+        let many: Vec<String> = ["a", "b", "c", "d"].map(str::to_owned).into();
+        assert_eq!(
+            describe_rejected_entries(&many),
+            "Не распознано: a, b и ещё 2"
+        );
+        let long = describe_rejected_entries(&["я".repeat(300)]);
+        assert_eq!(long, format!("Не распознано: {}…", "я".repeat(27)));
+    }
+
+    #[test]
+    fn a_parent_domain_covers_only_its_subdomains() {
+        let listed = ["example.org".to_owned(), "a.example.net".to_owned()];
+        let covering = |candidate| covering_bypass_domain(&listed, candidate);
+        assert_eq!(covering("portal.example.org"), Some("example.org"));
+        assert_eq!(covering("x.y.a.example.net"), Some("a.example.net"));
+        assert_eq!(covering("example.org"), None);
+        assert_eq!(covering("myexample.org"), None);
+        assert_eq!(covering("example.net"), None);
     }
 
     #[test]
