@@ -11,17 +11,46 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::time::{Duration, Instant};
 
+const USAGE: &str = "\
+Использование: proxyswitch-ctl КОМАНДА
+
+  status [--json]             состояние туннеля и защиты
+  watch [--json]              то же при каждом изменении
+  connect normal|payment      включить туннель
+  disconnect                  отключить и вернуть прямой доступ
+  reconnect                   переподключить
+
+  profiles                    сохранённые профили в JSON, без паролей
+  profile-select ИМЯ          выбрать профиль
+  profile-import ИМЯ          сохранить профиль из JSON в стандартном вводе
+  profile-delete ИМЯ          удалить профиль вместе с паролем
+
+  bypass                      исключения в JSON
+  bypass-add САЙТ             добавить сайты
+  bypass-remove САЙТ          удалить сайты
+
+  mark                        отметить сбой в журнале
+  selftest                    проверка на стенде";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["status"] => cmd_status(),
+        ["status"] => cmd_status(print_snapshot),
+        ["status", "--json"] => cmd_status(print_snapshot_json),
         ["profiles"] => proxy_profiles(None),
         ["profile-import", name] => proxy_profiles(Some(name)),
+        ["profile-select", name] => cmd_change_profile(name, |name, version| {
+            Command::SelectProfile { name, version }
+        }),
+        ["profile-delete", name] => cmd_change_profile(name, |name, version| {
+            Command::DeleteProfile { name, version }
+        }),
         ["bypass"] => cmd_bypass_list(),
         ["bypass-add", raw] => cmd_bypass_mutate(raw, true),
         ["bypass-remove", raw] => cmd_bypass_mutate(raw, false),
-        ["watch"] => cmd_watch(),
+        ["watch"] => cmd_watch(print_snapshot),
+        ["watch", "--json"] => cmd_watch(print_snapshot_json),
         ["connect", "normal"] => cmd_command(Command::Connect {
             mode: ConnectMode::Normal,
         }),
@@ -35,9 +64,7 @@ fn main() -> ExitCode {
         }),
         ["selftest"] => cmd_selftest(),
         _ => {
-            eprintln!(
-                "Использование: proxyswitch-ctl status | profiles | profile-import ИМЯ | bypass | bypass-add САЙТ | bypass-remove САЙТ | watch | connect normal|payment | disconnect | reconnect | mark | selftest"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -96,6 +123,28 @@ fn proxy_profiles(import_name: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_change_profile(
+    name: &str,
+    command: impl FnOnce(String, u64) -> Command,
+) -> Result<(), String> {
+    let mut client = PipeClient::connect_command_only()?;
+    client.verify_service_pid(SERVICE_NAME)?;
+    let Reply::Settings { settings } = client.request(Command::GetSettings)? else {
+        return Err("Не удалось получить профили.".into());
+    };
+    let version = settings
+        .get("settingsVersion")
+        .and_then(Value::as_u64)
+        .ok_or("Служба не вернула версию настроек.")?;
+    match client.request(command(name.to_owned(), version))? {
+        Reply::Done | Reply::Settings { .. } => {
+            println!("OK");
+            Ok(())
+        }
+        _ => Err("Неожиданный ответ службы.".into()),
+    }
+}
+
 fn cmd_bypass_list() -> Result<(), String> {
     let mut client = PipeClient::connect_command_only()?;
     client.verify_service_pid(SERVICE_NAME)?;
@@ -111,7 +160,7 @@ fn cmd_bypass_list() -> Result<(), String> {
 }
 
 fn cmd_bypass_mutate(raw_input: &str, should_add: bool) -> Result<(), String> {
-    let parsed_entries = parse_bypass_domain_entries(raw_input).map_err(|e| e.to_string())?;
+    let parsed_entries = parse_bypass_domain_entries(raw_input)?;
     let mut client = PipeClient::connect_command_only()?;
     client.verify_service_pid(SERVICE_NAME)?;
     let Reply::Settings { settings } = client.request(Command::GetSettings)? else {
@@ -146,19 +195,19 @@ fn cmd_bypass_mutate(raw_input: &str, should_add: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_status() -> Result<(), String> {
+fn cmd_status(print: fn(&Snapshot)) -> Result<(), String> {
     let mut client = PipeClient::connect_command_only()?;
     match client.request(Command::GetSnapshot)? {
         Reply::Snapshot { snapshot } => {
-            print_snapshot(&snapshot);
+            print(&snapshot);
             Ok(())
         }
         _ => Err("Неожиданный ответ на GetSnapshot.".into()),
     }
 }
 
-fn cmd_watch() -> Result<(), String> {
-    PipeClient::connect_default()?.watch_snapshots(|snapshot| print_snapshot(&snapshot))
+fn cmd_watch(print: fn(&Snapshot)) -> Result<(), String> {
+    PipeClient::connect_default()?.watch_snapshots(|snapshot| print(&snapshot))
 }
 
 fn cmd_command(cmd: Command) -> Result<(), String> {
@@ -301,4 +350,9 @@ fn print_snapshot(s: &Snapshot) {
             "Normal"
         }
     );
+}
+
+/// One line per state, with the field names of the service protocol.
+fn print_snapshot_json(s: &Snapshot) {
+    println!("{}", json!(s));
 }
