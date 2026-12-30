@@ -1,11 +1,12 @@
 //! Machine settings and DPAPI-protected service secret storage (task 3.8).
 
-use crate::state::write_atomic;
+use crate::state::{suffixed, write_atomic};
 use proxyswitch_core::secret::Secret;
 use proxyswitch_core::settings::{self, ERR_UNREADABLE, Legacy, Machine, Settings, SettingsError};
 use proxyswitch_core::win::dpapi;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 pub fn load_machine(path: &Path) -> Result<Machine, SettingsError> {
     let bytes = std::fs::read(path).map_err(|_| SettingsError(ERR_UNREADABLE))?;
@@ -13,7 +14,56 @@ pub fn load_machine(path: &Path) -> Result<Machine, SettingsError> {
 }
 
 pub fn save_machine(path: &Path, machine: &Machine) -> io::Result<()> {
-    write_atomic(path, &settings::write_machine(machine))
+    let bytes = settings::write_machine(machine);
+    write_atomic(path, &bytes)?;
+    keep_backup(path, &bytes);
+    Ok(())
+}
+
+/// The copy always equals the last save, so it holds no password that the user deleted.
+fn keep_backup(path: &Path, bytes: &[u8]) {
+    let backup = suffixed(path, ".bak");
+    if write_atomic(&backup, bytes).is_err() {
+        let _ = std::fs::remove_file(&backup);
+    }
+}
+
+/// Reads the settings when the service starts; `None` when there are none to restore.
+/// An unreadable file is an error: starting without it would drop every profile at the next save.
+pub fn load_or_restore_machine(path: &Path) -> Result<Option<Machine>, String> {
+    let bytes = match read_patiently(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Не удалось прочитать {}: {e}", path.display())),
+    };
+    let backup = suffixed(path, ".bak");
+    if let Ok(machine) = settings::read_machine(&bytes) {
+        if !backup.exists() {
+            keep_backup(path, &bytes);
+        }
+        return Ok(Some(machine));
+    }
+    // A failed copy must not keep the service down: the content is damaged anyway.
+    let _ = std::fs::copy(path, suffixed(path, ".damaged"));
+    let Ok(machine) = load_machine(&backup) else {
+        return Ok(None);
+    };
+    write_atomic(path, &settings::write_machine(&machine))
+        .map_err(|e| format!("Не удалось восстановить {}: {e}", path.display()))?;
+    Ok(Some(machine))
+}
+
+/// An antivirus or a backup program can hold the file for a moment after a boot.
+fn read_patiently(path: &Path) -> io::Result<Vec<u8>> {
+    for _ in 0..20 {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+    std::fs::read(path)
 }
 
 /// Validates raw settings JSON from the UI dialog and saves `settings.json` atomically without
@@ -23,7 +73,11 @@ pub fn update_settings(
     owner_sid: &str,
     raw_value: &serde_json::Value,
 ) -> Result<Machine, String> {
-    let existing = load_machine(path).ok();
+    let existing = match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Не удалось прочитать {}: {e}", path.display())),
+        Ok(bytes) => Some(settings::read_machine(&bytes).map_err(|e| e.to_string())?),
+    };
     let parsed = settings::parse(raw_value).map_err(|e| e.to_string())?;
     let Some(valid) = parsed else {
         return Err(settings::ERR_HOST.to_owned());
@@ -330,6 +384,87 @@ mod tests {
         std::fs::write(&secret_path, [1, 2, 3]).unwrap();
         remove_orphaned_legacy_password(&single, &secret_path).unwrap();
         assert!(secret_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn machine_with_profile() -> Machine {
+        settings::read_machine(
+            &serde_json::to_vec(&json!({
+                "settingsVersion": 3, "ownerSid": SID, "proxyHost": "192.0.2.1",
+                "profiles": {"active": "Work", "entries": {
+                    "Work": {"proxyHost": "192.0.2.1", "proxyType": "http", "proxyPort": 8080,
+                        "proxyUser": "", "expectedExitIp": null, "protected": [9, 9]}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn damaged_settings_come_back_from_the_last_save() {
+        let dir = temp_dir("restore");
+        let path = dir.join("settings.json");
+        assert_eq!(load_or_restore_machine(&path), Ok(None));
+
+        let saved = machine_with_profile();
+        save_machine(&path, &saved).unwrap();
+        // A power loss can leave a file of zeros.
+        std::fs::write(&path, [0; 64]).unwrap();
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(saved.clone())));
+        assert_eq!(load_machine(&path).unwrap(), saved);
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.damaged")).unwrap(),
+            [0; 64]
+        );
+
+        std::fs::write(&path, b"{").unwrap();
+        std::fs::remove_file(dir.join("settings.json.bak")).unwrap();
+        assert_eq!(load_or_restore_machine(&path), Ok(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_backup_follows_every_save() {
+        let dir = temp_dir("backup");
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.bak");
+        let mut machine = machine_with_profile();
+        // Settings written by an older version get a copy at the first start.
+        write_atomic(&path, &settings::write_machine(&machine)).unwrap();
+        load_or_restore_machine(&path).unwrap();
+        assert_eq!(load_machine(&backup).unwrap(), machine);
+
+        machine.profiles = Default::default();
+        save_machine(&path, &machine).unwrap();
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            std::fs::read(&path).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_held_by_another_program_are_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("held");
+        let path = dir.join("settings.json");
+        let machine = machine_with_profile();
+        save_machine(&path, &machine).unwrap();
+        let holder = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(load_machine(&path).is_err());
+        assert!(update_settings(&path, SID, &json!({"proxyHost": "192.0.2.9"})).is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        assert_eq!(load_or_restore_machine(&path), Ok(Some(machine)));
+        release.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1849,10 +1849,10 @@ fn make_summary(machine: &Machine) -> SettingsSummary {
 }
 
 fn load_or_bootstrap_machine() -> Result<Machine, String> {
-    if let Ok(machine) = secret_store::load_machine(&paths::settings_file()) {
+    if let Some(machine) = secret_store::load_or_restore_machine(&paths::settings_file())? {
         return Ok(machine);
     }
-    // If settings.json does not exist yet (or is partial), try reading ownerSid from migration.json.
+    // Without usable settings.json, try reading ownerSid from migration.json.
     if let Ok(bytes) = std::fs::read(paths::migration_file())
         && let Ok(val) =
             serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))

@@ -911,8 +911,7 @@ mod tests {
         assert_eq!(active.endpoint.proxy_host, "proxy.example");
         assert_eq!(reloaded.settings_version, before.settings_version);
         assert!(!persist_active_address(&mut machine, &path, new_address).unwrap());
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -959,8 +958,7 @@ mod tests {
         assert!(active_password(&cleared, &legacy).unwrap().is_none());
         secret_store::remove_cleared_legacy_password(&cleared, &legacy).unwrap();
         assert!(!legacy.exists());
-        std::fs::remove_file(settings_path).unwrap();
-        std::fs::remove_dir(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -1052,8 +1050,7 @@ mod tests {
             active_password(&vm, &legacy).unwrap().unwrap().expose(),
             "new-test-secret"
         );
-        std::fs::remove_file(&settings_path).unwrap();
-        std::fs::remove_dir(&temp_dir).unwrap();
+        std::fs::remove_dir_all(&temp_dir).unwrap();
     }
 
     #[tokio::test]
