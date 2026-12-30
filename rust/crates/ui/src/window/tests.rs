@@ -17,6 +17,7 @@ exit $child.ExitCode
 "#;
         let status = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env_remove("PSModulePath")
             .env(
                 "PROXYSWITCH_TEST_WINDOW_EXE",
                 std::env::current_exe().unwrap(),

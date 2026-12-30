@@ -584,6 +584,8 @@ pub(crate) fn powershell_output(script: &str) -> Option<String> {
             "-Command",
             script,
         ])
+        // Under PowerShell 7 this names its modules, which 5.1 finds first and cannot load.
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

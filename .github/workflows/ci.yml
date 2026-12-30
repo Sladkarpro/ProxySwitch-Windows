@@ -30,7 +30,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: go engine tests
         shell: pwsh
         run: ./rust/engine/build-engine.ps1
